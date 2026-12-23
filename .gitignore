@@ -1,0 +1,22 @@
+# Secretos
+.env
+.env.*
+!.env.example
+
+# Dependencias y build
+node_modules/
+dist/
+coverage/
+
+# Estado local del bot (sesiones, aprobaciones, auditoría, locks)
+.omniclaude/
+data/
+logs/
+*.log
+*.jsonl
+
+# Editor / SO
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
