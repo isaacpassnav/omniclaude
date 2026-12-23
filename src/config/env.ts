@@ -1,0 +1,43 @@
+import { z } from 'zod';
+import { LEVELS, type Level } from '../policy/types.js';
+
+/** Convierte "a,b,c" en ["a","b","c"] sin vacíos. */
+const csv = z
+  .string()
+  .transform((s) => s.split(',').map((x) => x.trim()).filter(Boolean));
+
+const EnvSchema = z.object({
+  TELEGRAM_TOKEN: z.string().regex(/^\d{6,12}:[A-Za-z0-9_-]{30,}$/, 'TELEGRAM_TOKEN falta o no tiene formato de token de bot'),
+  WORKDEV_ROOT: z.string().min(3).default('D:\\workDev'),
+  DEFAULT_LEVEL: z.enum(['basico', 'intermedio']).default('basico'),
+  APPROVAL_TIMEOUT_MIN: z.coerce.number().int().min(1).max(240).default(10),
+  BASE_BRANCH: z.string().min(1).default('main'),
+  VERIFY_SCRIPTS: csv.default(['test', 'lint', 'build', 'typecheck', 'format', 'check']),
+  MAX_TURNS: z.coerce.number().int().min(1).default(200),
+  MAX_SESSION_MIN: z.coerce.number().int().min(5).default(240),
+  ABUSE_MAX_PER_MIN: z.coerce.number().int().min(5).default(30),
+  STATE_DIR: z.string().default('.omniclaude'),
+});
+
+/** Configuración validada del bot. */
+export type AppConfig = z.infer<typeof EnvSchema> & { defaultLevel: Level };
+
+/** Error de configuración con mensaje legible en español. */
+export class ConfigError extends Error {
+  override readonly name = 'ConfigError';
+}
+
+/**
+ * Valida las variables de entorno. Lanza {@link ConfigError} con la lista de problemas.
+ * Nunca incluye valores en el mensaje (podrían ser secretos).
+ */
+export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
+  const parsed = EnvSchema.safeParse(source);
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => `- ${i.path.join('.')}: ${i.message}`).join('\n');
+    throw new ConfigError(`Configuración inválida en .env:\n${issues}`);
+  }
+  const level = parsed.data.DEFAULT_LEVEL;
+  if (!LEVELS.includes(level)) throw new ConfigError(`DEFAULT_LEVEL inválido`);
+  return { ...parsed.data, defaultLevel: level };
+}

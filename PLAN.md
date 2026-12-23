@@ -14,65 +14,51 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
 ## Etapa 1 — MVP (un proyecto, niveles básico e intermedio)
 
 **Base**
-- [ ] Proyecto TS: `package.json` (pnpm), `tsconfig` estricto, ESLint, Vitest, scripts
-      `typecheck|lint|test|dev`. Versión del SDK fija.
-- [ ] `src/config/env.ts`: zod (`TELEGRAM_TOKEN`, `OWNER_CHAT_ID`, `APPROVAL_TIMEOUT_MIN`,
-      `PROJECT_PATH`, `LOG_DIR`). Aviso si `ANTHROPIC_API_KEY` está definida. `.env.example`.
-- [ ] `src/audit/log.ts`: auditoría JSONL (mensaje, aprobación, acción, decisión de política),
-      siempre redactada.
+- [x] Proyecto TS estricto (pnpm, TypeScript 6 — typescript-eslint aún no soporta TS 7), ESLint
+      `strictTypeChecked` (prohíbe `any`), Vitest. Versiones fijas. `pnpm check`.
+- [x] `src/config/env.ts`: zod, `.env.example`. Aviso y borrado de `ANTHROPIC_API_KEY`.
+- [x] `src/audit/audit.ts`: auditoría JSONL diaria, redactada, rotación a 30 días.
 
 **Seguridad**
-- [ ] `src/security/redact.ts`: redactor portado de `medex/scripts/check-secrets.mjs` + URLs con
-      contraseña + contenido de `.env`. Tests con cada patrón.
-- [ ] `src/policy/engine.ts`: función pura `(level, tool, input, ctx) → allow|ask|deny + razón`.
-      Lista de prohibidos (§3.4), lista de "pide permiso" y matriz básico/intermedio (§3.3).
-      Analiza los comandos de Bash/PowerShell (git push/merge/rebase, `--force`, borrados,
-      instalaciones, rutas fuera del repo).
-- [ ] Tests del motor: cada caso negativo del §7 (push a `main` aprobado → igual `deny`,
-      leer `.env`, `rm` fuera del repo, etc.).
-- [ ] Hook git `pre-push` en el repo controlado si `OMNICLAUDE=1` (como en medex) y reglas
-      `deny` en los settings de la sesión.
-- [ ] **Freno de emergencia** `/panico`: corta la sesión, apaga el bot y deja un candado en disco
-      (`.omniclaude/LOCKED`). Mientras exista, el bot no arranca ni obedece; solo se quita
-      **en la laptop** (`pnpm unlock`). Quien robe tu Telegram puede activarlo, pero no desactivarlo.
-- [ ] Topes por sesión: `maxTurns`, presupuesto estimado y duración máxima. Al alcanzarlos,
-      pausa y pide confirmación.
-- [ ] Detector de abuso: más de N mensajes o aprobaciones por minuto, o actividad en
-      horario inusual → candado automático + aviso.
-- [ ] Aviso a Telegram de cada intento de emparejamiento o de mensaje desde otro chat.
-- [ ] Doc `docs/seguridad.md`: qué hacer si roban Telegram, el token o la laptop (revocar el
-      token en BotFather, cerrar sesiones de Telegram, `claude /logout`).
+- [x] `src/security/redact.ts`: patrones de `check-secrets.mjs` + proveedores + valores reales
+      de los `.env` del bot y del proyecto conectado. Tests.
+- [x] `src/policy/engine.ts` + `shell.ts` + `paths.ts`: motor puro, analiza Bash/PowerShell
+      (cd, `git -C`, shells anidados, `$(...)`, bloques `{ }`, redirecciones).
+- [x] Tests del motor: prohibidos en los 3 niveles, sensibles, matriz de niveles (91 casos).
+- [~] Defensa fuera del modelo: `OMNICLAUDE=1` en el entorno de Claude (activa el pre-push de
+      medex). Falta: instalar un pre-push propio en repos que no lo tengan.
+- [x] `/panico` + candado `.omniclaude/LOCKED` + `pnpm unlock` solo local.
+- [~] Topes: `MAX_TURNS` y `MAX_SESSION_MIN` (cierra la sesión). Falta: tope de costo estimado.
+- [~] Detector de abuso por mensajes/minuto → candado. Falta: horario inusual.
+- [x] Aviso a Telegram de intentos desde otros chats (máx. 1 por minuto) y auditoría.
+- [x] `docs/seguridad.md`.
 
 **Sesión Claude**
-- [ ] `src/claude/session.ts`: `query()` en streaming, cola de mensajes, `interrupt()`,
-      `session_id`, una sesión activa (lock por carpeta).
-- [ ] Hook PreToolUse → motor de políticas. `canUseTool` → puente de aprobaciones.
-- [ ] Mantener viva la sesión mientras haya subagentes (según el resultado del prototipo).
-- [ ] Detectar los límites de uso (`rate_limit_event`, `api_retry`) → avisar y pausar limpio.
+- [x] `src/claude/session.ts`: streaming, cola, `interrupt`, `setModel`, `session_id`, una sola
+      sesión activa a la vez, entorno sin `TELEGRAM_TOKEN`.
+- [x] Hook PreToolUse → motor; `canUseTool` → Telegram (reevalúa el motor como segunda capa).
+- [x] Subagentes vivos (validado en el prototipo); avisos de subagente lanzado y terminado.
+- [~] Límites de uso: `rate_limit_event` → aviso y pausa. Falta: `api_retry` con `usage_limit`.
 
 **Telegram**
-- [ ] `src/telegram/bot.ts`: grammY, long polling, `NODE_OPTIONS=--use-system-ca`, backoff,
-      allowlist (otro chat → ignorar + auditar).
-- [ ] `src/telegram/format.ts`: partir a 4096 sin romper bloques de código, escape de
-      MarkdownV2 con texto plano como respaldo. Tests (emoji, caracteres especiales, código largo).
-- [ ] Preguntas → botones inline + "Otro" (texto libre) + multiselección.
-- [ ] Permisos → mensaje (herramienta, comando o archivo, nivel, motivo) + **Aprobar / Rechazar
-      / Rechazar y explicar** + expiración → `deny`.
-- [ ] Idempotencia: ignorar `update_id` y `callback_query` duplicados o de aprobaciones viejas.
-- [ ] Comandos: `/start`, `/conectar` (elegir carpeta de `D:\workDev`), `/nivel basico|intermedio`,
-      `/estado`, `/pausa`, `/seguir`, `/stop`, `/log`, `/ayuda`. Texto libre → la sesión activa.
-- [ ] Comandos de Claude (ADR §7b): `/model`, `/effort`, `/usage`, `/resume`, `/clear`,
-      `/compact`, `/soltar` (devuelve el `claude --resume <id>` para seguir en la laptop).
-- [ ] Opciones en texto plano → instrucción en el `append` + botones de respuesta rápida
-      como respaldo. Multiselección con ✅/⬜ + Enviar.
-- [ ] Script simple para arrancar el bot (la tarea programada completa queda en la etapa 3).
-- [ ] Progreso agrupado: arranque, subagente terminado, commit, resumen final.
+- [x] `src/telegram/app.ts` + `outbox.ts`: grammY long polling, allowlist, reintentos 429 y
+      backoff de red, un único punto de salida redactado.
+- [x] `format.ts`: partir sin romper bloques de código ni emojis (grafemas, UTF-16). Tests.
+      Se envía en texto plano (MarkdownV2 queda para después: menos riesgo de errores de escape).
+- [x] Preguntas → botones + "Otro" + multiselección ✅/⬜ + Enviar.
+- [x] Permisos → mensaje detallado + Aprobar / Rechazar / Rechazar y explicar + expiración.
+- [x] Idempotencia: cada botón se resuelve una vez; viejos → "Ya no está vigente".
+- [x] Comandos: `/start`, `/conectar`, `/nueva`, `/nivel`, `/estado`, `/pausa`, `/seguir`,
+      `/stop`, `/soltar`, `/vscode`, `/log`, `/panico`, `/ayuda`; `/model`, `/effort`,
+      `/usage`, `/resume`, `/clear`, `/compact`. Otros `/comandos` pasan a Claude Code.
+- [x] Opciones numeradas en texto → botones de respuesta rápida; instrucción en el `append`.
+- [x] `pnpm start` (la tarea programada queda en la etapa 3).
+- [x] Progreso agrupado (ventana de 1,5 s): subagentes, commit, push, fin de turno.
 
 **Cierre de la etapa**
-- [ ] Pruebas manuales del §7 que aplican (intermedio con commits, 3 opciones, "Otro",
-      expiración, rechazo con explicación, otro chat, secreto redactado, salida larga,
-      `/stop` con subagente, tests rojos sin commit).
-- [ ] `CHANGELOG.md`, handoff.
+- [x] Prueba de humo local: `/usage`, Write en main → permiso → aprobado, push a main → deny duro.
+- [x] Pruebas manuales por Telegram (2026-12-22): permisos, expiración, bloqueo de merge a main, preguntas + "Otro", multiselección, .env negado, /estado /usage /log /soltar /panico. 5 ajustes corregidos.
+- [ ] Commit y handoff.
 
 ## Etapa 2 — Nivel absoluto
 - [ ] `/nivel absoluto` con confirmación extra y caducidad: **código TOTP** de una app

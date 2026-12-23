@@ -1,0 +1,70 @@
+/**
+ * Punto de entrada de omniclaude. Uso: `pnpm start` (lee .env).
+ */
+import { join } from 'node:path';
+import { ConfigError, loadConfig } from './config/env.js';
+import { StateStore, StateError } from './state/store.js';
+import { AuditLog } from './audit/audit.js';
+import { Redactor } from './security/redact.js';
+import { OmniBot } from './telegram/app.js';
+
+async function main(): Promise<number> {
+  const config = loadConfig();
+  const store = new StateStore(config.STATE_DIR);
+
+  const lock = store.getLock();
+  if (lock) {
+    console.error(`🔒 omniclaude está bloqueado desde ${lock.at} (${lock.reason}).\n   Si fuiste tú y ya revisaste, desbloquea con: pnpm unlock`);
+    return 2;
+  }
+  const release = store.acquireInstance();
+
+  const redactor = new Redactor();
+  redactor.addKnownValues([config.TELEGRAM_TOKEN]);
+  redactor.addFromEnvMap(process.env);
+  const audit = new AuditLog(join(store.dir, 'logs'), redactor);
+
+  if (process.env['ANTHROPIC_API_KEY']) {
+    console.warn('⚠️  ANTHROPIC_API_KEY está definida en tu entorno: omniclaude la quita para usar tu suscripción.');
+  }
+
+  let exitCode = 0;
+  const bot = new OmniBot({
+    config,
+    store,
+    audit,
+    redactor,
+    onShutdown: (code) => {
+      exitCode = code;
+    },
+  });
+
+  const shutdown = (signal: string): void => {
+    console.log(`\nRecibí ${signal}: apagando…`);
+    void bot.stop(signal);
+  };
+  process.once('SIGINT', () => {
+    shutdown('SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    shutdown('SIGTERM');
+  });
+
+  audit.write('session', { event: 'bot_start', pid: process.pid });
+  try {
+    await bot.start();
+  } finally {
+    audit.write('session', { event: 'bot_stop', exitCode });
+    release();
+  }
+  return exitCode;
+}
+
+main().then(
+  (code) => process.exit(code),
+  (err: unknown) => {
+    if (err instanceof ConfigError || err instanceof StateError) console.error(err.message);
+    else console.error('Error fatal:', err);
+    process.exit(1);
+  },
+);

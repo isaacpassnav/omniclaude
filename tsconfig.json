@@ -11,5 +11,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["spike", "src", "test"]
+  "include": ["spike", "src", "test", "vitest.config.ts"]
 }
