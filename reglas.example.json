@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "business": {
+    "name": "Tienda Ejemplo",
+    "description": "Tienda en línea con pagos. Lo más delicado: cobros, datos de clientes y la base de datos de producción."
+  },
+  "root": "D:/proyectos",
+  "extraRoots": ["C:/Users/mi-usuario/Desktop"],
+  "baseBranch": "main",
+  "protectedBranches": ["release/*"],
+  "rules": [
+    { "match": "terraform\\s+(apply|destroy)", "action": "deny", "reason": "Cambiar la infraestructura" },
+    { "match": "prisma\\s+migrate", "action": "ask", "reason": "Migraciones de base de datos" },
+    { "match": "/(pagos|payments)/", "action": "ask", "reason": "Código de cobros" }
+  ],
+  "guidelines": [
+    "Nunca usar datos reales de clientes en tests o ejemplos.",
+    "Todo cambio de precios necesita un test."
+  ],
+  "verifyScripts": ["test", "lint", "build", "typecheck"],
+  "checks": ["typecheck", "lint", "test"],
+  "limits": {
+    "defaultLevel": "basico",
+    "approvalMinutes": 10,
+    "maxTurns": 200,
+    "sessionMinutes": 240,
+    "sessionUsd": 20,
+    "actionsPerMinute": 30,
+    "absoluteMinutes": 120,
+    "checkMinutes": 10
+  },
+  "nightLock": "1-6",
+  "projects": [
+    {
+      "name": "tienda-web",
+      "path": "D:/proyectos/tienda-web",
+      "protectedBranches": ["dev"],
+      "workBranch": "omni/{fecha}-{tarea}",
+      "checks": ["typecheck", "lint", "test"],
+      "rules": [{ "match": "/checkout/", "action": "ask", "reason": "Flujo de compra" }],
+      "allowMerge": false,
+      "openWithoutCode": false
+    },
+    {
+      "name": "pruebas",
+      "path": "D:/proyectos/pruebas",
+      "allowMerge": true,
+      "openWithoutCode": true
+    }
+  ]
+}

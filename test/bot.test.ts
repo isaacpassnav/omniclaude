@@ -8,8 +8,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuditLog } from '../src/audit/audit.js';
 import { claudeMemoryDir, type PermissionAnswer, type SessionHooks, type SessionLike, type SessionOptions } from '../src/claude/session.js';
-import { loadConfig } from '../src/config/env.js';
+import { buildConfig, loadEnv } from '../src/config/env.js';
 import { ProjectRegistry } from '../src/projects/registry.js';
+import { parseRules } from '../src/rules/rules.js';
 import { Redactor } from '../src/security/redact.js';
 import { newTotpSecret, totpCode } from '../src/security/totp.js';
 import { StateStore, type SavedSession } from '../src/state/store.js';
@@ -197,9 +198,11 @@ const last = (): FakeSession => {
 };
 const registered = (): object[] => ['uno', 'dos'].map((name) => ({ name, path: join(root, name), openWithoutCode: true }));
 function boot(projects: object[] = registered(), night = 'off'): { exit: number | null; bot: OmniBot; done: Promise<void> } {
-  const config = loadConfig({ TELEGRAM_TOKEN: `123456:${'a'.repeat(35)}`, WORKDEV_ROOT: root, NIGHT_LOCK: night });
-  const file = join(store.dir, 'projects.json');
-  writeFileSync(file, JSON.stringify({ projects, extraRoots: [join(root, '.escritorio')] }));
+  const rules = parseRules({
+    version: 1, business: { name: 'Prueba', description: 'x' }, root, extraRoots: [join(root, '.escritorio')], baseBranch: 'main',
+    guidelines: ['No usar datos reales.'], verifyScripts: ['test'], checks: ['test'], nightLock: night, projects,
+  });
+  const config = buildConfig(loadEnv({ TELEGRAM_TOKEN: `123456:${'a'.repeat(35)}` }), rules);
   const redactor = new Redactor();
   const run: { exit: number | null; bot: OmniBot; done: Promise<void> } = {
     exit: null,
@@ -208,7 +211,7 @@ function boot(projects: object[] = registered(), night = 'off'): { exit: number 
       config, store, redactor, apiRoot,
       audit: new AuditLog(join(store.dir, 'logs'), redactor),
       awake: new KeepAwake(() => undefined),
-      registry: ProjectRegistry.load(file, { root, baseBranch: 'main', verifyScripts: ['test'], checks: ['test'] }),
+      registry: new ProjectRegistry(rules),
       onShutdown: (code) => {
         run.exit = code;
       },

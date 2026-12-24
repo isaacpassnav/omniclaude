@@ -12,6 +12,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
+    "rules:init": "node --env-file-if-exists=.env --import tsx src/cli/init.ts",
+    "rules:brief": "node --import tsx src/cli/brief.ts",
     "totp": "node --import tsx src/cli/totp.ts",
     "autostart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/autostart.ps1"
   },

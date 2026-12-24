@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 2026-12-24 — Reglas en un solo lugar (ADR 0004)
+- `.omniclaude/reglas.json` reúne negocio, proyectos, ramas, prohibiciones, permisos, topes y horarios. Reemplaza a
+  `projects.json` y a casi todo `.env`. Sin reglas válidas el bot no arranca.
+- `omni init` las crea con preguntas o migra las anteriores; `omni brief` genera el brief y el plan.
+- Reglas y ramas protegidas generales para todos los proyectos, y criterios en texto que se le recuerdan a Claude.
+- Claude tiene prohibido correr `omni unlock`, `totp`, `init` y `brief`.
+
 ## 2026-12-24 — Pendientes de la etapa 1
 - Tope de costo estimado por sesión (`MAX_SESSION_USD`, 20): Claude termina su tarea y luego se pregunta; a 1,5
   veces el tope se corta y se guarda un handoff en la memoria del proyecto.

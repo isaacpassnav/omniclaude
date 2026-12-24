@@ -1,61 +1,71 @@
 import { z } from 'zod';
-import { LEVELS, type Level } from '../policy/types.js';
-
-/** Convierte "a,b,c" en ["a","b","c"] sin vacíos. */
-const csv = z
-  .string()
-  .transform((s) => s.split(',').map((x) => x.trim()).filter(Boolean));
-
-/** "1-6" → de 1:00 a 6:00; "off" → sin bloqueo. */
-const nightWindow = z
-  .string()
-  .regex(/^(off|([01]?\d|2[0-3])-([01]?\d|2[0-3]))$/i, 'usa el formato "1-6" (horas de 0 a 23) u "off"')
-  .transform((s) => {
-    const [from = '', to = ''] = s.split('-');
-    return /^off$/i.test(s) || Number(from) === Number(to) ? null : { from: Number(from), to: Number(to) };
-  });
+import type { Level } from '../policy/types.js';
+import type { Rules } from '../rules/rules.js';
+import { ConfigError } from './errors.js';
 
 const EnvSchema = z.object({
   TELEGRAM_TOKEN: z.string().regex(/^\d{6,12}:[A-Za-z0-9_-]{30,}$/, 'TELEGRAM_TOKEN falta o no tiene formato de token de bot'),
-  WORKDEV_ROOT: z.string().min(3).default('D:\\workDev'),
-  DEFAULT_LEVEL: z.enum(['basico', 'intermedio']).default('basico'),
-  APPROVAL_TIMEOUT_MIN: z.coerce.number().int().min(1).max(240).default(10),
-  BASE_BRANCH: z.string().min(1).default('main'),
-  VERIFY_SCRIPTS: csv.default(['test', 'lint', 'build', 'typecheck', 'format', 'check']),
-  MAX_TURNS: z.coerce.number().int().min(1).default(200),
-  MAX_SESSION_MIN: z.coerce.number().int().min(5).default(240),
-  /** Costo estimado (USD) al que la sesión se pausa y pregunta si sigue. */
-  MAX_SESSION_USD: z.coerce.number().min(1).default(20),
-  ABUSE_MAX_PER_MIN: z.coerce.number().int().min(5).default(30),
-  /** Franja en la que el bot pide el código antes de obedecer. */
-  NIGHT_LOCK: nightWindow.default({ from: 1, to: 6 }),
-  /** Minutos que dura el nivel absoluto antes de volver a intermedio. */
-  ABSOLUTE_MAX_MIN: z.coerce.number().int().min(5).max(720).default(120),
-  /** Scripts que se corren tras cada turno en absoluto (si existen en el proyecto). */
-  ABSOLUTE_CHECKS: csv.default(['typecheck', 'lint', 'test']),
-  CHECK_TIMEOUT_MIN: z.coerce.number().int().min(1).max(60).default(10),
   STATE_DIR: z.string().default('.omniclaude'),
 });
 
-/** Configuración validada del bot. */
-export type AppConfig = z.infer<typeof EnvSchema> & { defaultLevel: Level };
+/** Variables que antes se leían de `.env` y ahora viven en `reglas.json`. */
+export const MOVED_VARS = [
+  'WORKDEV_ROOT', 'DEFAULT_LEVEL', 'APPROVAL_TIMEOUT_MIN', 'BASE_BRANCH', 'VERIFY_SCRIPTS', 'MAX_TURNS', 'MAX_SESSION_MIN',
+  'MAX_SESSION_USD', 'ABUSE_MAX_PER_MIN', 'NIGHT_LOCK', 'ABSOLUTE_MAX_MIN', 'ABSOLUTE_CHECKS', 'CHECK_TIMEOUT_MIN',
+] as const;
 
-/** Error de configuración con mensaje legible en español. */
-export class ConfigError extends Error {
-  override readonly name = 'ConfigError';
+/** Lo secreto y lo técnico, desde `.env`. */
+export type EnvConfig = z.infer<typeof EnvSchema>;
+
+/** Configuración del bot: `.env` más los topes de las reglas. */
+export interface AppConfig extends EnvConfig {
+  WORKDEV_ROOT: string;
+  APPROVAL_TIMEOUT_MIN: number;
+  MAX_TURNS: number;
+  MAX_SESSION_MIN: number;
+  MAX_SESSION_USD: number;
+  ABUSE_MAX_PER_MIN: number;
+  NIGHT_LOCK: Rules['nightLock'];
+  ABSOLUTE_MAX_MIN: number;
+  ABSOLUTE_CHECKS: readonly string[];
+  CHECK_TIMEOUT_MIN: number;
+  /** Reglas en texto que se le recuerdan a Claude. */
+  guidelines: readonly string[];
+  defaultLevel: Level;
 }
 
 /**
  * Valida las variables de entorno. Lanza {@link ConfigError} con la lista de problemas.
  * Nunca incluye valores en el mensaje (podrían ser secretos).
  */
-export function loadConfig(source: NodeJS.ProcessEnv = process.env): AppConfig {
+export function loadEnv(source: NodeJS.ProcessEnv = process.env): EnvConfig {
   const parsed = EnvSchema.safeParse(source);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `- ${i.path.join('.')}: ${i.message}`).join('\n');
     throw new ConfigError(`Configuración inválida en .env:\n${issues}`);
   }
-  const level = parsed.data.DEFAULT_LEVEL;
-  if (!LEVELS.includes(level)) throw new ConfigError(`DEFAULT_LEVEL inválido`);
-  return { ...parsed.data, defaultLevel: level };
+  // Ignorarlas en silencio dejaría al dueño creyendo que un tope sigue vigente.
+  const moved = MOVED_VARS.filter((k) => source[k] !== undefined);
+  if (moved.length > 0) throw new ConfigError(`Estas variables ya no van en .env, sino en reglas.json: ${moved.join(', ')}.\nPásalas ahí y bórralas de .env.`);
+  return parsed.data;
+}
+
+/** Une `.env` y reglas en la configuración que usa el bot. */
+export function buildConfig(env: EnvConfig, rules: Rules): AppConfig {
+  const { limits } = rules;
+  return {
+    ...env,
+    WORKDEV_ROOT: rules.root,
+    APPROVAL_TIMEOUT_MIN: limits.approvalMinutes,
+    MAX_TURNS: limits.maxTurns,
+    MAX_SESSION_MIN: limits.sessionMinutes,
+    MAX_SESSION_USD: limits.sessionUsd,
+    ABUSE_MAX_PER_MIN: limits.actionsPerMinute,
+    NIGHT_LOCK: rules.nightLock,
+    ABSOLUTE_MAX_MIN: limits.absoluteMinutes,
+    ABSOLUTE_CHECKS: rules.checks,
+    CHECK_TIMEOUT_MIN: limits.checkMinutes,
+    guidelines: rules.guidelines,
+    defaultLevel: limits.defaultLevel,
+  };
 }

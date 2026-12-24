@@ -24,11 +24,13 @@ Funciona igual en cmd, PowerShell, Git Bash y la terminal de VS Code:
 |---|---|
 | `omni status` | ¿Está encendido y conectado a Telegram? |
 | `omni start` | Lo enciende y confirma la conexión |
-| `omni restart` | Lo reinicia (tras cambiar código, `.env` o `projects.json`) |
+| `omni restart` | Lo reinicia (tras cambiar código, `.env` o las reglas) |
 | `omni stop` | Lo apaga **y no revive** hasta `omni start` |
 | `omni log` | Últimas líneas de la consola del bot |
 | `omni unlock` | Quita el candado de `/panico` |
 | `omni totp` | Configura el código de la app autenticadora |
+| `omni init` | Crea tus reglas con preguntas (`.omniclaude/reglas.json`) |
+| `omni brief [carpeta]` | Genera tu brief y tu plan desde las reglas |
 
 `omniclaude` es otra cosa: el lanzador antiguo de Edubba.
 
@@ -52,14 +54,14 @@ Funciona igual en cmd, PowerShell, Git Bash y la terminal de VS Code:
 `/soltar` cierra la sesión del bot y te da el `claude --resume <id>` para seguir en la terminal.
 
 ## Pausas automáticas
-- **Costo:** al pasar `MAX_SESSION_USD` estimados (20 por defecto) Claude **termina su tarea** y después el bot
+- **Costo:** al pasar `limits.sessionUsd` estimados (20 por defecto) Claude **termina su tarea** y después el bot
   pregunta: Seguir, Guardar avance y cerrar, o Cerrar. Si llega a 1,5 veces el tope sin terminar (30), la corta,
   Claude deja un handoff en su memoria del proyecto y la sesión queda en pausa.
   Con la suscripción no se cobra: es un freno por si Claude se descontrola.
 - **Límite de uso del plan:** corta el turno, guarda tus mensajes y te avisa cuando se libera.
 
 ## Bloqueo de madrugada
-De **1:00 a 6:00** (`NIGHT_LOCK` en `.env`) el bot pide tu código antes de obedecer. Lo pones una vez y vale
+De **1:00 a 6:00** (`nightLock` en las reglas) el bot pide tu código antes de obedecer. Lo pones una vez y vale
 hasta que termina la franja o se reinicia el bot; después ejecuta lo que habías pedido.
 `/pausa`, `/stop` y `/panico` funcionan siempre sin código. Las tareas que ya estaban en curso siguen.
 
@@ -70,12 +72,12 @@ hasta que termina la franja o se reinicia el bot; después ejecuta lo que había
 - Lo que escribas con el bot apagado no se procesa: al volver te dice cuántos mensajes llegaron.
 
 ## Qué proyectos se pueden abrir
-- **🔑 Todos piden tu código**: los de `D:\workDev`, registrados o no, y los repos git de `extraRoots` (tu Escritorio).
+- **🔑 Todos piden tu código**: los de `root`, registrados o no, y los repos git de `extraRoots` (tu Escritorio).
   Un código aceptado hace menos de 2 minutos también vale.
-- **🔓 Se abren directo** solo los marcados con `"openWithoutCode": true` en `projects.json` (hoy, `omniclaude-sandbox`).
+- **🔓 Se abren directo** solo los marcados con `"openWithoutCode": true` en las reglas (hoy, `omniclaude-sandbox`).
 
 ## Registrar un proyecto
-En la laptop, edita `.omniclaude/projects.json` (modelo: `projects.example.json`), usa rutas con `/` y
+En la laptop, agrégalo en `projects` de `.omniclaude/reglas.json` (modelo: `reglas.example.json`), usa rutas con `/` y
 luego `omni restart`. Si hay un error, el bot no arranca y `omni start` muestra cuál es.
 
 - `protectedBranches`: ramas que se tratan como `main`. Admite `*`.

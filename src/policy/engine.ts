@@ -70,7 +70,7 @@ export function evaluate(toolName: string, input: Record<string, unknown>, ctx: 
   return toDecision(worst(classifyTool(toolName, input, ctx), classifyExtra(input, ctx)), ctx);
 }
 
-/** Reglas propias del proyecto: se suman a las generales y nunca las relajan. */
+/** Reglas del dueño (generales y del proyecto): se suman a las generales y nunca las relajan. */
 function classifyExtra(input: Record<string, unknown>, ctx: PolicyContext): Verdict {
   let result = v('read', 'sin reglas extra');
   if (!ctx.extraRules?.length) return result;
@@ -79,7 +79,7 @@ function classifyExtra(input: Record<string, unknown>, ctx: PolicyContext): Verd
   const subjects = [...(command ? [command] : []), ...paths.map((p) => resolvePath(p, ctx.projectRoot).replace(/\\/g, '/'))];
   for (const r of ctx.extraRules) {
     if (!subjects.some((s) => r.match.test(s))) continue;
-    result = worst(result, v(r.action === 'deny' ? 'forbidden' : 'sensitive', `Regla del proyecto: ${r.reason}`));
+    result = worst(result, v(r.action === 'deny' ? 'forbidden' : 'sensitive', `Regla del dueño: ${r.reason}`));
   }
   return result;
 }
@@ -152,7 +152,7 @@ function classifyWritePath(target: string, cwd: string, ctx: PolicyContext, bran
 function rawCommandChecks(cmd: string): Verdict | null {
   const checks: [RegExp, string][] = [
     [/--no-verify\b/i, 'Saltarse los hooks de git (--no-verify) está prohibido.'],
-    [/\b(pnpm|npm|yarn)\s+(run\s+)?(unlock|totp)\b|cli[\\/](unlock|totp)\b/i, 'El candado y el código TOTP solo los maneja el dueño en la laptop.'],
+    [/\b(pnpm|npm|yarn)\s+(run\s+)?(unlock|totp|rules:\w+)\b|\bomni(\.cmd)?\s+(unlock|totp|init|brief)\b|cli[\\/](unlock|totp|init|brief)\b/i, 'El candado, el código TOTP y las reglas solo los maneja el dueño en la laptop.'],
     [/core\.hooksPath/i, 'Cambiar core.hooksPath desactiva los hooks de seguridad: prohibido.'],
     [/\bALLOW_PROD\b|\bPROD_DB_URL\b|supabase-prod/i, 'Acceso de escritura a producción: prohibido.'],
     [/--dangerously-skip-permissions|--permission-mode\s+bypassPermissions/i, 'Saltarse los permisos de Claude Code: prohibido.'],

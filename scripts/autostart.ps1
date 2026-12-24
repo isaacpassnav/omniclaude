@@ -1,6 +1,9 @@
 # Controla el bot desde cualquier carpeta (comando "omni") y su arranque automatico.
-# Uso: omni start | stop | restart | status | log | unlock | totp | install | remove
-param([ValidateSet('install', 'remove', 'start', 'stop', 'restart', 'status', 'log', 'unlock', 'totp')][string]$Action = 'status')
+# Uso: omni start | stop | restart | status | log | unlock | totp | init | brief [carpeta] | install | remove
+param(
+  [ValidateSet('install', 'remove', 'start', 'stop', 'restart', 'status', 'log', 'unlock', 'totp', 'init', 'brief')][string]$Action = 'status',
+  [string]$Folder = ''
+)
 
 $name = 'omniclaude-bot'
 $root = Split-Path -Parent $PSScriptRoot
@@ -104,4 +107,11 @@ switch ($Action) {
   'log' { Get-Content (Join-Path $state 'logs\bot.log') -Tail 30 -Encoding UTF8 }
   'unlock' { Set-Location $root; node --import tsx src/cli/unlock.ts }
   'totp' { Set-Location $root; node --import tsx src/cli/totp.ts }
+  'init' { Set-Location $root; node --env-file-if-exists=.env --import tsx src/cli/init.ts }
+  'brief' {
+    # La carpeta es relativa a donde estas parado, no a la del bot.
+    if ($Folder) { $Folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder) }
+    Set-Location $root
+    if ($Folder) { node --import tsx src/cli/brief.ts $Folder } else { node --import tsx src/cli/brief.ts }
+  }
 }

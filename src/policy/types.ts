@@ -28,7 +28,7 @@ export type Decision =
   | { kind: 'ask'; reason: string; action: ActionClass; sensitive: boolean }
   | { kind: 'deny'; reason: string; action: ActionClass };
 
-/** Regla extra de un proyecto: solo endurece (preguntar o prohibir). */
+/** Regla extra del dueño: solo endurece (preguntar o prohibir). */
 export interface ExtraRule {
   match: RegExp;
   action: 'ask' | 'deny';
@@ -46,7 +46,7 @@ export interface PolicyContext {
   baseBranch: string;
   /** Otras ramas protegidas igual que la base; admiten "*". */
   protectedBranches?: readonly string[];
-  /** Reglas propias del proyecto. */
+  /** Reglas del dueño: generales y del proyecto. */
   extraRules?: readonly ExtraRule[];
   /** Scripts de package.json que cuentan como verificación (test, lint...). */
   verifyScripts: readonly string[];

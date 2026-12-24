@@ -1,8 +1,10 @@
 /**
- * Punto de entrada de omniclaude. Uso: `pnpm start` (lee .env).
+ * Punto de entrada de omniclaude. Uso: `pnpm start` (lee .env y las reglas).
  */
 import { join } from 'node:path';
-import { ConfigError, loadConfig } from './config/env.js';
+import { buildConfig, loadEnv } from './config/env.js';
+import { ConfigError } from './config/errors.js';
+import { loadRules, RULES_FILE } from './rules/rules.js';
 import { StateStore, StateError } from './state/store.js';
 import { AuditLog } from './audit/audit.js';
 import { Redactor } from './security/redact.js';
@@ -11,20 +13,17 @@ import { KeepAwake } from './system/keepAwake.js';
 import { OmniBot } from './telegram/app.js';
 
 async function main(): Promise<number> {
-  const config = loadConfig();
-  const store = new StateStore(config.STATE_DIR);
+  const env = loadEnv();
+  const store = new StateStore(env.STATE_DIR);
 
   const lock = store.getLock();
   if (lock) {
     console.error(`🔒 omniclaude está bloqueado desde ${lock.at} (${lock.reason}).\n   Si fuiste tú y ya revisaste, desbloquea con: pnpm unlock`);
     return 2;
   }
-  const registry = ProjectRegistry.load(join(store.dir, 'projects.json'), {
-    root: config.WORKDEV_ROOT,
-    baseBranch: config.BASE_BRANCH,
-    verifyScripts: config.VERIFY_SCRIPTS,
-    checks: config.ABSOLUTE_CHECKS,
-  });
+  const rules = loadRules(join(store.dir, RULES_FILE));
+  const config = buildConfig(env, rules);
+  const registry = new ProjectRegistry(rules);
   const release = store.acquireInstance();
 
   const redactor = new Redactor();

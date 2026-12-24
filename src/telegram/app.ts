@@ -69,7 +69,7 @@ const COMMANDS: [string, string][] = [
 ];
 
 /** Variables del bot que no se pasan a Claude ni a los scripts del proyecto. */
-const STRIP_ENV = ['TELEGRAM_TOKEN', 'WORKDEV_ROOT', 'DEFAULT_LEVEL', 'APPROVAL_TIMEOUT_MIN', 'ABUSE_MAX_PER_MIN', 'STATE_DIR'];
+const STRIP_ENV = ['TELEGRAM_TOKEN', 'STATE_DIR'];
 /** Códigos incorrectos seguidos que activan el candado. */
 const MAX_CODE_FAILURES = 5;
 /** Código de salida que le pide al lanzador volver a levantar el bot. */
@@ -670,7 +670,7 @@ export class OmniBot {
   private async cmdProjects(): Promise<void> {
     const { projects } = this.deps.registry;
     if (projects.length === 0) {
-      await this.outbox.now('No hay proyectos registrados (.omniclaude/projects.json en la laptop). /conectar abre cualquier carpeta con las reglas generales.');
+      await this.outbox.now('No hay proyectos registrados ("projects" en .omniclaude/reglas.json, en la laptop). /conectar abre cualquier carpeta con las reglas generales.');
       return;
     }
     const lines = projects.map((p) => {
@@ -1141,6 +1141,8 @@ Escribe con la herramienta Write un archivo handoff en ${claudeMemoryDir(session
       const pattern = p.workBranch.replaceAll('{fecha}', 'AAAA-MM-DD').replaceAll('{tarea}', 'tarea-corta');
       lines.push(`Ramas protegidas: ${[p.baseBranch, ...p.protectedBranches].join(', ')}. Si estás en una, crea antes una rama de trabajo "${pattern}" desde origin/${p.baseBranch}. Si ya estás en una rama de trabajo, sigue en ella.`);
     }
+    const { guidelines } = this.deps.config;
+    if (guidelines.length > 0) lines.push('Reglas del dueño, obligatorias:', ...guidelines.map((g) => `- ${g}`));
     if (this.level === 'absoluto') {
       lines.push(
         'Trabajas con mucha autonomía: antes de cada acción relevante (dependencias, borrados, push, scripts) escribe en una o dos líneas sus pros, contras, riesgo y cómo se vuelve atrás.',
@@ -1323,7 +1325,7 @@ Escribe con la herramienta Write un archivo handoff en ${claudeMemoryDir(session
       return;
     }
     if (!def.allowMerge) {
-      await this.outbox.now(`🔒 /merge está apagado en ${def.name}. Alternativa: pídele a Claude un pull request y haz el merge en la app de GitHub.\nPara activarlo, en la laptop: "allowMerge": true en .omniclaude/projects.json y omni restart.`);
+      await this.outbox.now(`🔒 /merge está apagado en ${def.name}. Alternativa: pídele a Claude un pull request y haz el merge en la app de GitHub.\nPara activarlo, en la laptop: "allowMerge": true en .omniclaude/reglas.json y omni restart.`);
       return;
     }
     if (!this.deps.store.getTotp()) {

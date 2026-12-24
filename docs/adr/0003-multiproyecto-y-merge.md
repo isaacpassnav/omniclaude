@@ -1,6 +1,6 @@
 # ADR 0003 — Multiproyecto, reinicios y /merge
 
-Estado: aceptado (2026-12-23).
+Estado: aceptado (2026-12-23). El registro pasó a `reglas.json`: ver ADR 0004.
 
 ## Decisiones
 1. **Una sola sesión activa en total.** Con dos proyectos en un mismo chat es fácil aprobar algo en el

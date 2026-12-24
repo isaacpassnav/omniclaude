@@ -6,19 +6,19 @@
 |---|---|---|
 | Allowlist por `chat_id` | Nadie más puede usar el bot. El emparejamiento solo vale con el código que aparece en la consola local. | `src/telegram/app.ts` |
 | Motor de políticas (hook PreToolUse) | Lo prohibido se niega en todos los modos y no se puede aprobar desde Telegram. | `src/policy/engine.ts` |
-| Puente de permisos (`canUseTool`) | Lo que el nivel no deja hacer solo se pregunta, y caduca en `APPROVAL_TIMEOUT_MIN`. | `src/claude/session.ts` |
+| Puente de permisos (`canUseTool`) | Lo que el nivel no deja hacer solo se pregunta, y caduca en `limits.approvalMinutes`. | `src/claude/session.ts` |
 | Redactor | Nada sale a Telegram ni al log sin pasar por él: patrones de tokens + valores reales de los `.env`. | `src/security/redact.ts` |
 | Entorno limpio | Claude no hereda `TELEGRAM_TOKEN` ni `ANTHROPIC_API_KEY`. | `ClaudeSession.start` |
-| Detector de abuso | Más de `ABUSE_MAX_PER_MIN` acciones por minuto → candado. | `src/security/guard.ts` |
+| Detector de abuso | Más de `limits.actionsPerMinute` acciones por minuto → candado. | `src/security/guard.ts` |
 | Código TOTP | Lo piden "absoluto" y las aprobaciones sensibles. Con solo tu Telegram no alcanza. Cinco fallos → candado. | `src/security/totp.ts`, `pnpm totp` |
-| Registro de proyectos | Ramas protegidas y reglas propias que solo endurecen. Claude no puede leerlo ni editarlo. | `src/projects/registry.ts` |
+| Reglas del dueño (`reglas.json`) | Proyectos, ramas protegidas, prohibiciones y topes. Solo endurecen, y sin ellas el bot no arranca. Claude no puede leerlas ni editarlas. | `src/rules/rules.ts`, ADR 0004 |
 | `/merge` | Única vía a la rama base: la ejecuta el bot, con verificación y código TOTP. Apagada por defecto. | `src/projects/merge.ts`, ADR 0003 |
-| Abrir un proyecto | Pide el código TOTP, salvo los marcados `openWithoutCode` (solo repos de prueba). Fuera de `WORKDEV_ROOT` solo se ofrecen repos git de `extraRoots`. | `src/projects/registry.ts` |
+| Abrir un proyecto | Pide el código TOTP, salvo los marcados `openWithoutCode` (solo repos de prueba). Fuera de `root` solo se ofrecen repos git de `extraRoots`. | `src/projects/registry.ts` |
 | Bloqueo de madrugada | De 1:00 a 6:00 pide el código TOTP antes de obedecer; solo los frenos pasan sin él. Requiere TOTP configurado. | `src/security/night.ts` |
 | Checkpoints | Los archivos del proyecto se pueden devolver con `/rollback`. | `src/checkpoint/` |
 | Candado de pánico | `/panico` o el detector apagan el bot; **solo** se quita en la laptop. | `.omniclaude/LOCKED`, `pnpm unlock` |
 | Hook pre-push | Segunda barrera: con `OMNICLAUDE=1` git rechaza el push a ramas protegidas. Se instala si el repo no tiene hooks propios. | `src/projects/pushGuard.ts` |
-| Topes | `MAX_TURNS` por turno; `MAX_SESSION_MIN` y `MAX_SESSION_USD` por sesión. | `.env` |
+| Topes | Turnos por mensaje; minutos y costo por sesión. | `limits` en las reglas |
 | Sin cobros extra | El pago por uso extra está desactivado en la cuenta; el SDK usa la suscripción. | — |
 
 ## Qué hacer si…

@@ -14,8 +14,10 @@ botones, aprobar o rechazar acciones y mandar instrucciones.
 ```powershell
 pnpm install
 copy .env.example .env   # y pon TELEGRAM_TOKEN
+pnpm rules:init          # preguntas para crear tus reglas (obligatorio)
+pnpm rules:brief         # genera tu brief y tu plan: léelos antes de seguir
+pnpm totp                # configura el código para abrir proyectos, absoluto, lo sensible y /merge
 pnpm start               # muestra el código de emparejamiento la primera vez
-pnpm totp                # configura el código para absoluto, lo sensible y /merge
 pnpm autostart install   # arranque automático + comando `omni` desde cualquier carpeta
 ```
 
@@ -24,9 +26,39 @@ Uso diario, desde la laptop y el celular: [`docs/guia-de-uso.md`](docs/guia-de-u
 En Telegram: `/start <código>`, luego `/conectar`. `/ayuda` lista todos los comandos.
 Para seguir en la laptop: `/soltar` devuelve el `claude --resume <id>`.
 
+## Tus reglas
+
+**Es lo primero que hay que definir.** Todo lo que el bot puede hacer está en un solo archivo:
+`.omniclaude/reglas.json`. Sin él, o con un error, el bot no arranca.
+
+1. **Créalo** con `omni init` (o `pnpm rules:init`), que te hace preguntas. También puedes copiar el ejemplo
+   [`reglas.example.json`](reglas.example.json) a `.omniclaude/reglas.json` y editarlo.
+2. **Genera tu brief y tu plan** con `omni brief`. Salen en `.omniclaude/BRIEF.md` y `.omniclaude/PLAN.md`; el plan
+   señala lo que te falta definir. Para otra carpeta: `omni brief D:/ruta`.
+3. **Léelos y corrige las reglas** antes de implementar o llevar algo a producción.
+4. **Aplícalas** con `omni restart`. Cada vez que cambies las reglas, repite desde el paso 2.
+
+| Clave | Qué define |
+|---|---|
+| `business` | Nombre del negocio y qué es lo más delicado |
+| `root`, `extraRoots` | Carpetas donde se pueden abrir proyectos. Usa `/` en las rutas |
+| `baseBranch`, `protectedBranches` | Ramas a las que Claude nunca sube. Admiten `*` |
+| `rules` | Comandos o rutas que se prohíben (`deny`) o piden permiso (`ask`). `match` es una expresión regular |
+| `guidelines` | Reglas en texto. Se le recuerdan a Claude, pero **el código no las hace cumplir** |
+| `verifyScripts`, `checks` | Scripts que corren sin preguntar en intermedio, y los que deben pasar en absoluto y antes de `/merge` |
+| `limits`, `nightLock` | Topes de tiempo, costo y acciones; horas en que pide código (`"off"` lo apaga) |
+| `projects` | Reglas propias de cada proyecto. Se suman a las generales |
+
+- **Solo agregan o endurecen.** Leer `.env`, el push forzado, subir a una rama protegida o desplegar siguen
+  prohibidos aunque el archivo diga otra cosa.
+- **Son privadas.** Git ignora `.omniclaude/` y Claude no puede leer ni cambiar esa carpeta.
+- [`BRIEF.md`](BRIEF.md) y [`PLAN.md`](PLAN.md) son los del autor: sirven de ejemplo, no de configuración.
+
+## Comandos
+
 | Comando | Qué hace |
 |---|---|
-| `/conectar [proyecto]` | Abre una sesión en una carpeta de `WORKDEV_ROOT` |
+| `/conectar [proyecto]` | Abre una sesión en una carpeta de tus reglas (pide código) |
 | `/proyectos`, `/nueva <proyecto> <tarea>` | Proyectos registrados; empezar una tarea |
 | `/merge` | Integra la rama en la base (si el proyecto lo permite) |
 | `/reiniciar` | Reinicia el bot y reabre la sesión |

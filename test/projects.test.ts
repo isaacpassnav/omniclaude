@@ -9,6 +9,7 @@ import type { PolicyContext } from '../src/policy/types.js';
 import { executeMerge, planMerge } from '../src/projects/merge.js';
 import { ensurePushGuard } from '../src/projects/pushGuard.js';
 import { ProjectRegistry } from '../src/projects/registry.js';
+import { parseRules } from '../src/rules/rules.js';
 import { createWorktree, slug, workBranchName } from '../src/projects/worktree.js';
 
 let root = '';
@@ -24,12 +25,8 @@ const commit = (msg: string): void => {
   git(repo, 'add', '-A');
   git(repo, 'commit', '-q', '-m', msg);
 };
-const defaults = (): ConstructorParameters<typeof ProjectRegistry>[1] => ({ root, baseBranch: 'main', verifyScripts: ['test'], checks: ['test'] });
-const load = (content: unknown): ProjectRegistry => {
-  const f = join(root, 'projects.json');
-  writeFileSync(f, typeof content === 'string' ? content : JSON.stringify(content));
-  return ProjectRegistry.load(f, defaults());
-};
+const load = (over: object): ProjectRegistry =>
+  new ProjectRegistry(parseRules({ version: 1, business: { name: 'x', description: 'x' }, root, baseBranch: 'main', verifyScripts: ['test'], checks: ['test'], ...over }));
 
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omni-proj-')));
@@ -51,13 +48,13 @@ afterEach(() => {
 });
 
 describe('registro de proyectos', () => {
-  it('sin archivo usa las reglas generales y /merge queda apagado', () => {
-    const p = ProjectRegistry.load(join(root, 'no-existe.json'), defaults()).forPath(repo);
+  it('sin registrar usa las reglas generales y /merge queda apagado', () => {
+    const p = load({}).forPath(repo);
     expect(p).toMatchObject({ name: 'app', baseBranch: 'main', allowMerge: false, openWithoutCode: false, registered: false });
   });
 
-  it('acepta BOM y completa los valores por defecto', () => {
-    const reg = load(`\uFEFF${JSON.stringify({ projects: [{ name: 'App', path: repo }] })}`);
+  it('completa los valores por defecto', () => {
+    const reg = load({ projects: [{ name: 'App', path: repo }] });
     expect(reg.byName('app')).toMatchObject({ allowMerge: false, openWithoutCode: false, checks: ['test'], registered: true });
     expect(reg.forPath(repo.toUpperCase()).name).toBe('App');
   });
@@ -66,9 +63,8 @@ describe('registro de proyectos', () => {
     ['regla que relaja', { projects: [{ name: 'a', path: 'X', rules: [{ match: 'x', action: 'allow', reason: 'r' }] }] }],
     ['clave desconocida', { projects: [{ name: 'a', path: 'X', allowMerg: true }] }],
     ['regex inválida', { projects: [{ name: 'a', path: 'X', rules: [{ match: '(', action: 'ask', reason: 'r' }] }] }],
-    ['JSON roto', '{'],
   ])('rechaza: %s', (_n, content) => {
-    expect(() => load(content)).toThrow(/inválido|no es JSON/);
+    expect(() => load(content)).toThrow(/Reglas inválidas/);
   });
 
   it('rechaza repetidos y rutas fuera de la raíz', () => {
@@ -78,6 +74,18 @@ describe('registro de proyectos', () => {
     const reg = load({ extraRoots: ['C:/Users/x/Desktop'], projects: [] });
     expect(reg.isAllowed('C:\\Users\\x\\Desktop\\curso')).toBe(true);
     expect(reg.isAllowed('C:\\Users\\x\\Documents')).toBe(false);
+  });
+});
+
+describe('reglas generales', () => {
+  it('se suman a las del proyecto y también valen sin registrar', () => {
+    const rule = (reason: string): object => ({ match: reason, action: 'deny', reason });
+    const reg = load({ protectedBranches: ['release/*'], rules: [rule('general')], projects: [{ name: 'app', path: repo, baseBranch: 'dev', protectedBranches: ['qa'], rules: [rule('propia')] }] });
+    const p = reg.forPath(repo);
+    expect(p.rules.map((r) => r.reason)).toEqual(['general', 'propia']);
+    expect(p.baseBranch).toBe('dev');
+    expect(p.protectedBranches).toEqual(['main', 'release/*', 'qa']);
+    expect(reg.forPath(join(root, 'otro'))).toMatchObject({ protectedBranches: ['release/*'], rules: [{ reason: 'general' }] });
   });
 });
 
@@ -126,7 +134,7 @@ describe('worktree', () => {
 
   it('parte de la base remota, no toca los cambios sin commit y no repite nombres', async () => {
     put('a.txt', 'cambio mío\n');
-    const project = ProjectRegistry.load('x', defaults()).forPath(repo);
+    const project = load({}).forPath(repo);
     const one = await createWorktree(project, root, 'login', env);
     const two = await createWorktree(project, root, 'login', env);
     expect(one.from).toBe('origin/main');
@@ -184,7 +192,7 @@ describe('protección de push', () => {
 });
 
 describe('/merge', () => {
-  const project = () => ProjectRegistry.load('x', defaults()).forPath(repo);
+  const project = () => load({}).forPath(repo);
   const remoteMain = (): string => git(remote, 'rev-parse', 'main');
   beforeEach(() => {
     git(repo, 'checkout', '-q', '-b', 'omni/x');

@@ -85,6 +85,10 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
 - [x] Pruebas manuales del dueño (2026-12-23/24): `/proyectos`, `/reiniciar`, `/rollback` y suspensión.
 - [ ] Prueba manual con un permiso pendiente: corte de Wi-Fi y reinicio (cubierto por tests).
 
+## Reglas en un solo lugar (ADR 0004)
+- [x] `reglas.json` con zod, `omni init` (preguntas y migración) y `omni brief` (brief y plan sin IA).
+- [x] `reglas.example.json`, README y tests.
+
 ## Etapa 4 — Más adelante (solo anotado)
 - Varios runners / escalabilidad.
 - Integración con el lanzador nocturno (`medex/scripts/omniclaude.ps1`).
