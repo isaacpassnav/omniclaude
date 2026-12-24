@@ -60,18 +60,14 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
 - [x] Pruebas manuales por Telegram (2026-12-22): permisos, expiración, bloqueo de merge a main, preguntas + "Otro", multiselección, .env negado, /estado /usage /log /soltar /panico. 5 ajustes corregidos.
 - [ ] Commit y handoff.
 
-## Etapa 2 — Nivel absoluto
-- [ ] `/nivel absoluto` con confirmación extra y caducidad: **código TOTP** de una app
-      autenticadora (no de Telegram), también exigido para aprobar acciones sensibles del §3.4.
-- [ ] Evaluación de riesgo antes de cada acción con efecto: pros, contras, qué rompe →
-      log + resumen en Telegram.
-- [ ] Checkpoints: commit/tag `omniclaude/checkpoint-<ts>` o worktree. Copia de archivos fuera
-      de git. Registro de cómo volver.
-- [ ] Verificación posterior (comandos del proyecto) y vuelta automática al checkpoint si falla.
-- [ ] `/rollback [id]`. Push solo a la rama de trabajo, previews.
-- [ ] Evaluar el modo `auto` del SDK como complemento (siempre con el hook por delante).
-- [ ] Pruebas: checkpoint + rollback tras romper el build, push a rama aprobado, push a `main`
-      bloqueado.
+## Etapa 2 — Nivel absoluto (ADR 0002)
+- [x] `/nivel absoluto` con código TOTP y caducidad; TOTP también para aprobar lo sensible.
+- [x] Evaluación de riesgo por reglas → log y Telegram; Claude escribe pros y contras.
+- [x] Checkpoints en refs ocultas + copia de archivos de fuera de git. `/rollback` con vista previa.
+- [x] Verificación tras cada turno; al segundo fallo vuelve al inicio del turno.
+- [x] Modo `auto` del SDK evaluado: no se usa.
+- [x] Prueba de punta a punta con Claude real y Telegram simulado (TOTP, test roto, restauración, deshacer).
+- [~] Prueba manual del dueño por Telegram (2026-12-23): absoluto, TOTP y aprobación sensible OK; falta `/rollback`.
 
 ## Etapa 3 — Multiproyecto y resiliencia
 - [ ] Registro de proyectos (`projects.json` validado con zod): ruta, rama base, patrón de
@@ -80,9 +76,8 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
 - [ ] Persistencia del estado (sesión, nivel, aprobaciones pendientes) y `resume` al reiniciar.
       Aprobación pendiente tras un reinicio → se vuelve a preguntar o caduca.
 - [ ] Una sola instancia (lockfile con PID), heartbeat en `/estado`.
-- [ ] Mantener la laptop despierta durante la sesión (`powercfg` o `SetThreadExecutionState`)
-      y restaurar después.
-- [ ] Tarea programada de Windows para arrancar al iniciar sesión.
+- [x] Laptop despierta mientras corre el bot con corriente (`scripts/keep-awake.ps1`).
+- [x] Tarea programada al iniciar sesión (`pnpm autostart install|remove|start|stop|status`).
 - [ ] Logs rotados.
 - [ ] Repo con cambios sin commit al iniciar → avisar y ofrecer un worktree.
 - [ ] Pruebas: suspensión o pérdida de Wi-Fi, reinicio con aprobación pendiente, dos proyectos

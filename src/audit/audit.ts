@@ -14,6 +14,8 @@ export type AuditKind =
   | 'session'
   | 'outbound'
   | 'security'
+  | 'risk'
+  | 'checkpoint'
   | 'error';
 
 /**

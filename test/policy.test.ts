@@ -202,3 +202,18 @@ describe('matriz de niveles (BRIEF §3.3)', () => {
     expect(evaluate('TodoWrite', {}, ctx('basico')).kind).toBe('allow');
   });
 });
+
+describe('nivel absoluto (etapa 2)', () => {
+  it('sigue preguntando por la rama base y lo que no se puede analizar', () => {
+    expect(evaluate('Edit', { file_path: `${ROOT}/src/a.ts` }, ctx('absoluto', 'main')).kind).toBe('ask');
+    expect(bash('git commit -m x', 'absoluto', 'main').kind).toBe('ask');
+    expect(bash('git push -u origin feat/x; comando-raro', 'absoluto').kind).toBe('ask');
+    expect(bash('node -e "algo()"', 'absoluto').kind).toBe('ask');
+    expect(bash('python -c "algo()"', 'absoluto').kind).toBe('ask');
+  });
+  it('no puede tocar el candado, el TOTP ni el estado del bot', () => {
+    for (const cmd of ['pnpm unlock', 'pnpm run totp', 'node --import tsx src/cli/unlock.ts', 'cat .omniclaude/totp.json', 'rm .omniclaude/LOCKED']) {
+      expect(bash(cmd, 'absoluto').kind, cmd).toBe('deny');
+    }
+  });
+});

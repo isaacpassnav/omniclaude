@@ -10,6 +10,8 @@
 | Redactor | Nada sale a Telegram ni al log sin pasar por él: patrones de tokens + valores reales de los `.env`. | `src/security/redact.ts` |
 | Entorno limpio | Claude no hereda `TELEGRAM_TOKEN` ni `ANTHROPIC_API_KEY`. | `ClaudeSession.start` |
 | Detector de abuso | Más de `ABUSE_MAX_PER_MIN` acciones por minuto → candado. | `src/security/guard.ts` |
+| Código TOTP | Lo piden "absoluto" y las aprobaciones sensibles. Con solo tu Telegram no alcanza. Cinco fallos → candado. | `src/security/totp.ts`, `pnpm totp` |
+| Checkpoints | Los archivos del proyecto se pueden devolver con `/rollback`. | `src/checkpoint/` |
 | Candado de pánico | `/panico` o el detector apagan el bot; **solo** se quita en la laptop. | `.omniclaude/LOCKED`, `pnpm unlock` |
 | Topes | `MAX_TURNS` por turno y `MAX_SESSION_MIN` por sesión. | `.env` |
 | Sin cobros extra | El pago por uso extra está desactivado en la cuenta; el SDK usa la suscripción. | — |
@@ -38,4 +40,5 @@ Es intencional (pánico o abuso). En la laptop: revisa el log y luego `pnpm unlo
 ## Límites conocidos
 - El análisis de comandos es estático: ante construcciones que no entiende, **pregunta** (nunca permite).
 - Si Telegram está comprometido, quien lo tenga puede aprobar lo que no está prohibido. Por eso lo
-  peligroso está prohibido en código y la etapa 2 añade un código TOTP para "absoluto" y lo sensible.
+  peligroso está prohibido en código, y "absoluto" y lo sensible piden un código TOTP (si lo configuraste).
+- En absoluto, los scripts del proyecto pueden hacer cosas que el análisis no ve (ADR 0002).

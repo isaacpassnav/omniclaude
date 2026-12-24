@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 2026-12-23 — Etapa 2 (nivel absoluto) y arranque automático
+- `/nivel absoluto` con código TOTP (`pnpm totp`), caducidad y verificación tras cada turno.
+- Checkpoints en refs ocultas de git y `/rollback` con vista previa y deshacer.
+- Aprobar algo sensible pide código cuando el TOTP está configurado.
+- La rama base, los comandos no reconocidos y el código en línea se preguntan también en absoluto.
+- Arranque al iniciar sesión, reintentos si se cae y laptop despierta con corriente.
+- Arreglos: un PID reutilizado por Windows ya no impide arrancar; clics muy rápidos ya no se pierden.
+
 ## 2026-12-22 — Etapa 1 (MVP)
 - Motor de políticas por niveles con análisis de Bash/PowerShell; prohibidos con deny duro.
 - Redactor de secretos (patrones + valores reales de .env) en el único punto de salida.

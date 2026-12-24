@@ -6,7 +6,7 @@ botones, aprobar o rechazar acciones y mandar instrucciones.
 
 - Corre solo en la laptop del dueño (Windows 11). Nada en la nube, sin Remote Control.
 - Un solo usuario (allowlist por `chat_id`, emparejado con un código local).
-- Niveles de control **básico** e **intermedio** (absoluto en la etapa 2). Las reglas sensibles
+- Niveles de control **básico**, **intermedio** y **absoluto** (con código TOTP). Las reglas sensibles
   se aplican en código: ver [`docs/seguridad.md`](docs/seguridad.md).
 
 ## Uso
@@ -15,6 +15,8 @@ botones, aprobar o rechazar acciones y mandar instrucciones.
 pnpm install
 copy .env.example .env   # y pon TELEGRAM_TOKEN
 pnpm start               # muestra el código de emparejamiento la primera vez
+pnpm totp                # configura el código para el nivel absoluto
+pnpm autostart install   # arranca solo al iniciar sesión (start | stop | status | remove)
 ```
 
 En Telegram: `/start <código>`, luego `/conectar`. `/ayuda` lista todos los comandos.
@@ -23,11 +25,27 @@ Para seguir en la laptop: `/soltar` devuelve el `claude --resume <id>`.
 | Comando | Qué hace |
 |---|---|
 | `/conectar [proyecto]` | Abre una sesión en una carpeta de `WORKDEV_ROOT` |
-| `/nivel basico\|intermedio` | Cambia el nivel en caliente |
+| `/nivel basico\|intermedio\|absoluto` | Cambia el nivel en caliente |
+| `/rollback` | Vuelve los archivos a un punto anterior |
 | `/estado`, `/usage`, `/log` | Estado, uso del plan, auditoría |
 | `/model`, `/effort`, `/clear`, `/compact`, `/resume` | Comandos de Claude Code |
 | `/pausa`, `/seguir`, `/stop`, `/soltar` | Control de la sesión |
 | `/panico` | Apaga y bloquea el bot (se desbloquea con `pnpm unlock` en la laptop) |
+
+## Logs
+
+En PowerShell, desde la carpeta del repo:
+
+```powershell
+# Consola del bot (cuando arranca con autostart); con -Wait se ve en vivo, Ctrl+C para salir
+Get-Content .omniclaude\logs\bot.log -Tail 20
+Get-Content .omniclaude\logs\bot.log -Tail 20 -Wait
+
+# Auditoría más reciente: acciones, permisos, checkpoints y errores
+Get-ChildItem .omniclaude\logs\audit-*.jsonl | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content -Tail 20 -Encoding UTF8
+```
+
+Desde Telegram, `/log` muestra lo último de la auditoría. Los logs no se suben al repo.
 
 ## Desarrollo
 

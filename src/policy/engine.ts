@@ -3,23 +3,9 @@
  * Función pura: (herramienta, input, contexto) → allow | ask | deny. Sin E/S.
  * Lo prohibido se niega en cualquier nivel y no se puede aprobar desde Telegram.
  */
-import type { Decision, Level, PolicyContext } from './types.js';
+import type { ActionClass, Decision, Level, PolicyContext } from './types.js';
 import { commandName, parseCommand, type Segment, type ShellKind } from './shell.js';
 import { isInside, isNullDevice, isProtectionPath, isSensitivePath, looksLikePath, resolvePath } from './paths.js';
-
-/** Clases de acción, de menor a mayor riesgo. */
-type ActionClass =
-  | 'read'
-  | 'verify'
-  | 'localWrite'
-  | 'networkRead'
-  | 'runCode'
-  | 'deps'
-  | 'destructive'
-  | 'pushWork'
-  | 'unknown'
-  | 'sensitive'
-  | 'forbidden';
 
 interface Verdict {
   cls: ActionClass;
@@ -35,24 +21,26 @@ const RANK: Record<ActionClass, number> = {
   deps: 5,
   destructive: 6,
   pushWork: 7,
-  unknown: 8,
-  sensitive: 9,
-  forbidden: 10,
+  baseWrite: 8,
+  unknown: 9,
+  sensitive: 10,
+  forbidden: 11,
 };
 
 /** Qué hace cada nivel con cada clase (excepto sensitive/forbidden, que son fijos). */
 const MATRIX: Record<Level, Record<Exclude<ActionClass, 'sensitive' | 'forbidden'>, 'allow' | 'ask'>> = {
   basico: {
     read: 'allow', verify: 'ask', localWrite: 'ask', networkRead: 'ask', runCode: 'ask',
-    deps: 'ask', destructive: 'ask', pushWork: 'ask', unknown: 'ask',
+    deps: 'ask', destructive: 'ask', pushWork: 'ask', baseWrite: 'ask', unknown: 'ask',
   },
   intermedio: {
     read: 'allow', verify: 'allow', localWrite: 'allow', networkRead: 'ask', runCode: 'ask',
-    deps: 'ask', destructive: 'ask', pushWork: 'ask', unknown: 'ask',
+    deps: 'ask', destructive: 'ask', pushWork: 'ask', baseWrite: 'ask', unknown: 'ask',
   },
   absoluto: {
     read: 'allow', verify: 'allow', localWrite: 'allow', networkRead: 'allow', runCode: 'allow',
-    deps: 'allow', destructive: 'allow', pushWork: 'allow', unknown: 'allow',
+    // La rama base y lo que no se pudo analizar se preguntan incluso aquí.
+    deps: 'allow', destructive: 'allow', pushWork: 'allow', baseWrite: 'ask', unknown: 'ask',
   },
 };
 
@@ -82,12 +70,12 @@ export function evaluate(toolName: string, input: Record<string, unknown>, ctx: 
 }
 
 function toDecision(verdict: Verdict, ctx: PolicyContext): Decision {
-  if (verdict.cls === 'forbidden') return { kind: 'deny', reason: verdict.reason };
-  if (verdict.cls === 'sensitive') return { kind: 'ask', reason: verdict.reason, sensitive: true };
+  if (verdict.cls === 'forbidden') return { kind: 'deny', reason: verdict.reason, action: verdict.cls };
+  if (verdict.cls === 'sensitive') return { kind: 'ask', reason: verdict.reason, action: verdict.cls, sensitive: true };
   const action = MATRIX[ctx.level][verdict.cls];
   return action === 'allow'
-    ? { kind: 'allow', reason: verdict.reason }
-    : { kind: 'ask', reason: verdict.reason, sensitive: false };
+    ? { kind: 'allow', reason: verdict.reason, action: verdict.cls }
+    : { kind: 'ask', reason: verdict.reason, action: verdict.cls, sensitive: false };
 }
 
 const str = (x: unknown): string | null => (typeof x === 'string' && x.length > 0 ? x : null);
@@ -134,7 +122,7 @@ function classifyWritePath(target: string, cwd: string, ctx: PolicyContext, bran
   if (isProtectionPath(abs)) return v('sensitive', `Toca archivos que protegen las reglas (hooks/settings): ${abs}`);
   if (!isInside(abs, ctx.projectRoot)) return v('localWrite', `memoria de Claude del proyecto: ${abs}`);
   if (branch !== null && branch === ctx.baseBranch) {
-    return v('destructive', `Edición directa en la rama base (${ctx.baseBranch}).`);
+    return v('baseWrite', `Edición directa en la rama base (${ctx.baseBranch}).`);
   }
   return v('localWrite', `edición dentro del proyecto: ${abs}`);
 }
@@ -147,6 +135,7 @@ function classifyWritePath(target: string, cwd: string, ctx: PolicyContext, bran
 function rawCommandChecks(cmd: string): Verdict | null {
   const checks: [RegExp, string][] = [
     [/--no-verify\b/i, 'Saltarse los hooks de git (--no-verify) está prohibido.'],
+    [/\b(pnpm|npm|yarn)\s+(run\s+)?(unlock|totp)\b|cli[\\/](unlock|totp)\b/i, 'El candado y el código TOTP solo los maneja el dueño en la laptop.'],
     [/core\.hooksPath/i, 'Cambiar core.hooksPath desactiva los hooks de seguridad: prohibido.'],
     [/\bALLOW_PROD\b|\bPROD_DB_URL\b|supabase-prod/i, 'Acceso de escritura a producción: prohibido.'],
     [/--dangerously-skip-permissions|--permission-mode\s+bypassPermissions/i, 'Saltarse los permisos de Claude Code: prohibido.'],
@@ -289,6 +278,9 @@ function classifySegment(seg: Segment, kind: ShellKind, ctx: PolicyContext, stat
   if (VERIFY_TOOLS.has(name)) return worst(result, withOutside(v('verify', `verificación (${name})`), outside));
   if (RUN_CODE.has(name)) {
     if (args.length === 1 && /^(-v|--version|-V)$/.test(args[0] ?? '')) return result;
+    if (args.some((a) => /^(-e|-c|-p|-pe|--eval|--print|eval|-r|-)$/.test(a))) {
+      return worst(result, withOutside(v('unknown', `código en línea que no se puede analizar (${name})`), outside));
+    }
     return worst(result, withOutside(v('runCode', `ejecuta código (${name} ${args.slice(0, 2).join(' ')})`), outside));
   }
 
@@ -373,7 +365,7 @@ function classifyGit(args: string[], ctx: PolicyContext, state: ShellState, outs
         if (sub === 'worktree' && rest[0] === 'remove') return v('destructive', 'Quitar un worktree.');
         return v('localWrite', `git ${sub}`);
       case 'commit':
-        return onBase ? v('destructive', `Commit directo en la rama base (${base}).`) : v('localWrite', 'git commit en rama de trabajo');
+        return onBase ? v('baseWrite', `Commit directo en la rama base (${base}).`) : v('localWrite', 'git commit en rama de trabajo');
       case 'checkout': case 'switch': {
         if (has('--', '.') || (sub === 'checkout' && has('-f', '--force'))) return v('destructive', 'Descarta cambios locales.');
         const target = rest.filter((x) => !x.startsWith('-')).at(-1);

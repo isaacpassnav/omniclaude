@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
 
 const OwnerSchema = z.object({ chatId: z.number().int(), pairedAt: z.string().optional() });
+const TotpSchema = z.object({ secret: z.string().min(16), lastCounter: z.number().int() });
 const LockSchema = z.object({ reason: z.string(), at: z.string() });
 
 /** Error de estado local (otra instancia corriendo, candado activo...). */
@@ -39,6 +41,19 @@ export class StateStore {
     writeFileSync(this.file('owner.json'), JSON.stringify({ chatId, pairedAt: new Date().toISOString() }));
   }
 
+  /** Clave TOTP y último código usado, o null si no se configuró. */
+  getTotp(): { secret: string; lastCounter: number } | null {
+    const f = this.file('totp.json');
+    if (!existsSync(f)) return null;
+    const parsed = TotpSchema.safeParse(JSON.parse(readFileSync(f, 'utf8')));
+    return parsed.success ? parsed.data : null;
+  }
+
+  /** Guarda la clave TOTP (CLI local) o avanza el último código usado. */
+  setTotp(secret: string, lastCounter: number): void {
+    writeFileSync(this.file('totp.json'), JSON.stringify({ secret, lastCounter }));
+  }
+
   /** Motivo del candado de pánico, o null si no hay candado. */
   getLock(): { reason: string; at: string } | null {
     const f = this.file('LOCKED');
@@ -65,7 +80,7 @@ export class StateStore {
     const f = this.file('bot.pid');
     if (existsSync(f)) {
       const pid = Number(readFileSync(f, 'utf8'));
-      if (Number.isInteger(pid) && pid !== process.pid && isAlive(pid)) {
+      if (Number.isInteger(pid) && pid !== process.pid && isAlive(pid) && isBot(pid)) {
         throw new StateError(`Ya hay un omniclaude corriendo (PID ${pid}).`);
       }
     }
@@ -73,6 +88,21 @@ export class StateStore {
     return () => {
       rmSync(f, { force: true });
     };
+  }
+}
+
+/** Windows reutiliza los PID tras reiniciar: confirma que el proceso sea el bot. */
+function isBot(pid: number): boolean {
+  if (process.platform !== 'win32') return true;
+  try {
+    const cmd = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true },
+    );
+    return /src[\\/]main\.ts/.test(cmd);
+  } catch {
+    return true; // ante la duda, no arrancar dos
   }
 }
 

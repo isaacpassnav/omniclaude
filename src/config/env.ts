@@ -16,6 +16,11 @@ const EnvSchema = z.object({
   MAX_TURNS: z.coerce.number().int().min(1).default(200),
   MAX_SESSION_MIN: z.coerce.number().int().min(5).default(240),
   ABUSE_MAX_PER_MIN: z.coerce.number().int().min(5).default(30),
+  /** Minutos que dura el nivel absoluto antes de volver a intermedio. */
+  ABSOLUTE_MAX_MIN: z.coerce.number().int().min(5).max(720).default(120),
+  /** Scripts que se corren tras cada turno en absoluto (si existen en el proyecto). */
+  ABSOLUTE_CHECKS: csv.default(['typecheck', 'lint', 'test']),
+  CHECK_TIMEOUT_MIN: z.coerce.number().int().min(1).max(60).default(10),
   STATE_DIR: z.string().default('.omniclaude'),
 });
 

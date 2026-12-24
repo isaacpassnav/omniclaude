@@ -1,9 +1,21 @@
-/** Niveles de control (BRIEF §3.3). "absoluto" se habilita en la etapa 2. */
+/** Niveles de control (BRIEF §3.3). */
 export const LEVELS = ['basico', 'intermedio', 'absoluto'] as const;
 export type Level = (typeof LEVELS)[number];
 
-/** Niveles que el bot deja elegir en esta etapa. */
-export const ENABLED_LEVELS: readonly Level[] = ['basico', 'intermedio'];
+/** Clases de acción, de menor a mayor riesgo. */
+export type ActionClass =
+  | 'read'
+  | 'verify'
+  | 'localWrite'
+  | 'networkRead'
+  | 'runCode'
+  | 'deps'
+  | 'destructive'
+  | 'pushWork'
+  | 'baseWrite'
+  | 'unknown'
+  | 'sensitive'
+  | 'forbidden';
 
 /**
  * Resultado del motor de políticas.
@@ -12,9 +24,9 @@ export const ENABLED_LEVELS: readonly Level[] = ['basico', 'intermedio'];
  * - deny: prohibido; ni con aprobación.
  */
 export type Decision =
-  | { kind: 'allow'; reason: string }
-  | { kind: 'ask'; reason: string; sensitive: boolean }
-  | { kind: 'deny'; reason: string };
+  | { kind: 'allow'; reason: string; action: ActionClass }
+  | { kind: 'ask'; reason: string; action: ActionClass; sensitive: boolean }
+  | { kind: 'deny'; reason: string; action: ActionClass };
 
 /** Contexto en el que se evalúa una herramienta. */
 export interface PolicyContext {

@@ -62,6 +62,13 @@ export interface SessionHooks {
   onRateLimit(info: SDKRateLimitInfo): Promise<void>;
   onClosed(reason: string): Promise<void>;
   onPolicy(toolName: string, input: Record<string, unknown>, decision: Decision): void;
+  /**
+   * Se llama antes de ejecutar una acción con efecto (crea el checkpoint).
+   * Devuelve null si todo bien, o el motivo por el que no hay punto de restauración.
+   */
+  beforeEffect(toolName: string, input: Record<string, unknown>, decision: Decision): Promise<string | null>;
+  /** Contexto que se agrega a cada mensaje (nivel actual, avisos). */
+  promptContext(): string;
   askPermission(req: PermissionRequest, signal: AbortSignal): Promise<PermissionAnswer>;
   /** Devuelve answers por texto de pregunta, o null si no hubo respuesta. */
   askQuestions(questions: Question[], signal: AbortSignal): Promise<Record<string, string> | null>;
@@ -130,6 +137,11 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
       yield msg;
     }
   }
+}
+
+/** La acción puede cambiar algo (no es solo lectura). */
+function hasEffect(d: Decision): boolean {
+  return d.action !== 'read' && d.action !== 'networkRead';
 }
 
 /** Lee la rama actual del repo (null si no es repo o falla). */
@@ -211,6 +223,10 @@ export class ClaudeSession {
   get currentLevel(): Level {
     return this.level;
   }
+  /** Subagentes que siguen corriendo. */
+  get runningAgents(): number {
+    return this.agentTasks.size;
+  }
   get isClosed(): boolean {
     return this.closedReason !== null;
   }
@@ -233,7 +249,10 @@ export class ClaudeSession {
         cwd: this.opts.projectRoot,
         permissionMode: 'default',
         canUseTool: this.canUseTool,
-        hooks: { PreToolUse: [{ hooks: [this.preToolUse] }] },
+        hooks: {
+          PreToolUse: [{ hooks: [this.preToolUse], timeout: 300 }],
+          UserPromptSubmit: [{ hooks: [this.promptSubmit] }],
+        },
         systemPrompt: { type: 'preset', preset: 'claude_code', append: APPEND_PROMPT },
         // Convención del dueño: commits y PRs sin atribución de IA.
         settings: { attribution: { commit: '', pr: '' } },
@@ -293,15 +312,23 @@ export class ClaudeSession {
     };
   }
 
-  private readonly preToolUse: HookCallback = (input, toolUseID) => Promise.resolve(this.decideHook(input, toolUseID));
+  private readonly promptSubmit: HookCallback = () =>
+    Promise.resolve({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: this.hooks.promptContext() } });
 
-  private decideHook(input: Parameters<HookCallback>[0], toolUseID: string | undefined): Awaited<ReturnType<HookCallback>> {
+  private readonly preToolUse: HookCallback = async (input, toolUseID) => {
     if (input.hook_event_name !== 'PreToolUse') return {};
     const toolName = input.tool_name;
     const toolInput = (typeof input.tool_input === 'object' && input.tool_input !== null ? input.tool_input : {}) as Record<string, unknown>;
     if (toolName === 'AskUserQuestion') return {}; // la maneja canUseTool
 
-    const decision = evaluate(toolName, toolInput, this.policyContext());
+    let decision = evaluate(toolName, toolInput, this.policyContext());
+    if (decision.kind === 'allow' && hasEffect(decision)) {
+      const problem = await this.hooks.beforeEffect(toolName, toolInput, decision);
+      if (problem !== null && this.level === 'absoluto') {
+        // Sin punto de restauración, absoluto no actúa solo.
+        decision = { kind: 'ask', action: decision.action, sensitive: false, reason: `${decision.reason} · sin punto de restauración: ${problem}` };
+      }
+    }
     this.hooks.onPolicy(toolName, toolInput, decision);
     if (toolUseID) this.decisions.set(toolUseID, decision);
     this.progressFor(toolName, toolInput, decision);
@@ -314,7 +341,7 @@ export class ClaudeSession {
         permissionDecisionReason: `omniclaude (${this.level}): ${decision.reason}`,
       },
     };
-  }
+  };
 
   private readonly canUseTool: CanUseTool = async (toolName, input, options): Promise<PermissionResult> => {
     if (toolName === 'AskUserQuestion') return this.handleQuestions(input, options.signal);
@@ -338,6 +365,7 @@ export class ClaudeSession {
     );
     switch (answer.kind) {
       case 'approve':
+        if (hasEffect(decision)) await this.hooks.beforeEffect(toolName, input, decision);
         return { behavior: 'allow', updatedInput: input };
       case 'reject':
         return {
@@ -386,6 +414,7 @@ export class ClaudeSession {
     this.lastActivity = new Date();
     switch (msg.type) {
       case 'assistant': {
+        this._busy = true; // también cuando un subagente despierta a la sesión
         const fromSub = msg.parent_tool_use_id !== null;
         for (const block of msg.message.content) {
           if (block.type === 'text' && block.text.trim()) await this.hooks.onText(block.text, fromSub);

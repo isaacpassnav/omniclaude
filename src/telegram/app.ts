@@ -11,10 +11,16 @@ import type { AppConfig } from '../config/env.js';
 import type { AuditLog } from '../audit/audit.js';
 import { parseDotEnv, type Redactor } from '../security/redact.js';
 import { RateGuard } from '../security/guard.js';
+import { verifyTotp } from '../security/totp.js';
+import { backupFile, CheckpointStore, type Change } from '../checkpoint/checkpoint.js';
+import { TurnGuard } from '../checkpoint/turnGuard.js';
+import { availableChecks, runChecks, type CheckResult } from '../verify/verify.js';
+import { assess } from '../policy/risk.js';
+import type { AwakeState, KeepAwake } from '../system/keepAwake.js';
 import type { StateStore } from '../state/store.js';
 import { PendingRegistry } from '../bridge/pending.js';
-import { ENABLED_LEVELS, LEVELS, type Level } from '../policy/types.js';
-import { isInside } from '../policy/paths.js';
+import { LEVELS, type Decision, type Level } from '../policy/types.js';
+import { isInside, resolvePath } from '../policy/paths.js';
 import {
   ClaudeSession,
   readBranch,
@@ -31,13 +37,14 @@ const COMMANDS: [string, string][] = [
   ['conectar', 'Elegir proyecto y abrir sesión'],
   ['nueva', '<proyecto> <tarea> — conectar y mandar tarea'],
   ['estado', 'Sesión, nivel, pendientes y uso'],
-  ['nivel', 'basico | intermedio'],
+  ['nivel', 'basico | intermedio | absoluto'],
   ['usage', 'Uso del plan y de la sesión'],
   ['model', 'opus | sonnet | haiku | fable'],
   ['effort', 'low | medium | high | xhigh | max'],
   ['resume', 'Retomar una sesión anterior'],
   ['clear', 'Conversación nueva (misma sesión)'],
   ['compact', 'Resumir la conversación'],
+  ['rollback', 'Volver a un punto de restauración'],
   ['pausa', 'Pausar y retener mis mensajes'],
   ['seguir', 'Reanudar'],
   ['stop', 'Cortar y cerrar la sesión'],
@@ -48,12 +55,25 @@ const COMMANDS: [string, string][] = [
   ['ayuda', 'Lista de comandos'],
 ];
 
+/** Variables del bot que no se pasan a Claude ni a los scripts del proyecto. */
+const STRIP_ENV = ['TELEGRAM_TOKEN', 'WORKDEV_ROOT', 'DEFAULT_LEVEL', 'APPROVAL_TIMEOUT_MIN', 'ABUSE_MAX_PER_MIN', 'STATE_DIR'];
+/** Códigos incorrectos seguidos que activan el candado. */
+const MAX_CODE_FAILURES = 5;
+
+const AWAKE_TEXT: Record<AwakeState, string> = {
+  awake: 'Laptop: enchufada, no se suspende',
+  battery: '⚠️ Laptop en batería: puede suspenderse',
+  error: '⚠️ Laptop: no pude evitar la suspensión',
+  off: 'Laptop: sin control de suspensión',
+};
+
 /** Dependencias del bot. */
 export interface BotDeps {
   config: AppConfig;
   store: StateStore;
   audit: AuditLog;
   redactor: Redactor;
+  awake: KeepAwake;
   /** Se llama al apagar por /panico. */
   onShutdown: (code: number) => void;
 }
@@ -81,6 +101,18 @@ export class OmniBot {
   private lastForeignNotice = 0;
   /** El último envío fue un /comando de Claude Code: su fin de turno no se anuncia. */
   private quietTurn = false;
+  /** La próxima respuesta de texto es un código: no se audita y se borra del chat. */
+  private freeTextSecret = false;
+  /** Una sola espera de texto a la vez. */
+  private textLock: Promise<unknown> = Promise.resolve();
+  private codeFailures = 0;
+  private turnGuard: TurnGuard | null = null;
+  /** Verificación o restauración en curso: los mensajes se guardan hasta que termine. */
+  private working: AbortController | null = null;
+  private absoluteUntil: Date | null = null;
+  private absoluteTimer: NodeJS.Timeout | null = null;
+  /** Avisos para Claude que van con el próximo mensaje. */
+  private notes: string[] = [];
 
   constructor(private readonly deps: BotDeps) {
     const { config } = deps;
@@ -110,6 +142,9 @@ export class OmniBot {
   /** Detiene el bot y cierra la sesión. */
   async stop(reason: string): Promise<void> {
     this.pending.cancelAll();
+    this.working?.abort();
+    if (this.absoluteTimer) clearTimeout(this.absoluteTimer);
+    if (this.sessionTimer) clearTimeout(this.sessionTimer);
     await this.session?.close(reason);
     await this.bot.stop();
   }
@@ -169,11 +204,11 @@ export class OmniBot {
     bot.command('soltar', () => this.cmdRelease());
     bot.command('vscode', () => this.cmdVscode());
     bot.command('log', () => this.cmdLog());
-    bot.command('rollback', () => this.outbox.now('↩️ /rollback llega en la etapa 2 (checkpoints).'));
+    bot.command('rollback', () => this.cmdRollback());
     bot.command('panico', () => this.panic('/panico desde Telegram'));
 
     bot.on('callback_query:data', (ctx) => this.onCallback(ctx));
-    bot.on('message:text', (ctx) => this.onText(ctx.message.text));
+    bot.on('message:text', (ctx) => this.onText(ctx.message.text, ctx.message.message_id));
     bot.on('message', (ctx) => ctx.reply('Por ahora solo entiendo texto.'));
 
     bot.catch((err) => {
@@ -193,7 +228,17 @@ export class OmniBot {
     }
   }
 
-  private async onText(text: string): Promise<void> {
+  private async onText(text: string, messageId?: number): Promise<void> {
+    if (this.freeTextId !== null && this.freeTextSecret) {
+      const id = this.freeTextId;
+      this.freeTextId = null;
+      this.deps.audit.write('inbound', { text: '(código)' });
+      if (messageId !== undefined && this.owner !== null) {
+        await this.bot.api.deleteMessage(this.owner, messageId).catch(() => undefined);
+      }
+      this.pending.resolve(id, text);
+      return;
+    }
     this.deps.audit.write('inbound', { text });
     if (this.freeTextId !== null) {
       const id = this.freeTextId;
@@ -208,6 +253,11 @@ export class OmniBot {
     if (this.paused) {
       this.held.push(text);
       await this.outbox.now(`⏸️ En pausa: guardé tu mensaje (${this.held.length}). /seguir para enviarlo.`);
+      return;
+    }
+    if (this.working) {
+      this.held.push(text);
+      await this.outbox.now('🔎 Estoy verificando el proyecto: envío tu mensaje al terminar.');
       return;
     }
     this.session.send(text);
@@ -233,6 +283,11 @@ export class OmniBot {
         accepted = true;
         await this.openSession(this.project, id);
       }
+    } else if (kind === 'b' || kind === 'y' || kind === 'n') {
+      accepted = true;
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
+      if (kind === 'b') this.detach(this.previewRollback(a));
+      if (kind === 'y') this.detach(this.applyRollback(a));
     } else if (kind === 'o') {
       const label = this.lastOptions[Number(a)];
       if (label && this.session) {
@@ -303,12 +358,20 @@ export class OmniBot {
       await prev.close('cambio de proyecto o sesión');
     }
     this.pending.cancelAll();
+    this.working?.abort();
+    this.leaveAbsolute();
+    this.notes = [];
     this.project = dir;
     this.paused = false;
     this.held = [];
     this.loadProjectSecrets(dir);
 
     const { config } = this.deps;
+    const store = new CheckpointStore(dir);
+    const hasGit = await store.isSupported();
+    this.turnGuard = hasGit
+      ? new TurnGuard(store, (scripts, signal) => runChecks(dir, scripts, this.childEnv(), config.CHECK_TIMEOUT_MIN * 60_000, signal))
+      : null;
     const session = new ClaudeSession(
       {
         projectRoot: dir,
@@ -316,7 +379,7 @@ export class OmniBot {
         baseBranch: config.BASE_BRANCH,
         verifyScripts: config.VERIFY_SCRIPTS,
         maxTurns: config.MAX_TURNS,
-        stripEnv: ['TELEGRAM_TOKEN', 'WORKDEV_ROOT', 'DEFAULT_LEVEL', 'APPROVAL_TIMEOUT_MIN', 'ABUSE_MAX_PER_MIN', 'STATE_DIR'],
+        stripEnv: STRIP_ENV,
         ...(resumeId ? { resumeId } : {}),
       },
       this.sessionHooks(),
@@ -334,6 +397,7 @@ export class OmniBot {
       resumeId ? `Retomando sesión ${resumeId.slice(0, 8)}…` : 'Sesión nueva. Escribe tu instrucción.',
     ];
     if (branch === config.BASE_BRANCH) lines.push(`⚠️ Estás en ${config.BASE_BRANCH}: pídele a Claude que cree una rama de trabajo.`);
+    if (!hasGit) lines.push('⚠️ No es la raíz de un repo git: aquí no hay checkpoints, /rollback ni nivel absoluto.');
     if (dirty > 0) lines.push(`⚠️ Hay ${dirty} archivo(s) con cambios sin commit.`);
     await this.outbox.now(lines.join('\n'));
   }
@@ -408,7 +472,8 @@ export class OmniBot {
         this.quietTurn = false;
         if (quiet && !info.isError) return;
         const secs = Math.round(info.durationMs / 1000);
-        await this.outbox.now(info.isError ? `⚠️ El turno terminó con error (${info.subtype}) tras ${secs} s.` : `🏁 Listo (${secs} s). Te escucho.`);
+        await this.outbox.now(info.isError ? `⚠️ El turno terminó con error (${info.subtype}) tras ${secs} s.` : `🏁 Listo (${secs} s).`);
+        if (!info.isError) this.detach(this.reviewTurn());
       },
       onRateLimit: async (info) => {
         this.lastRateLimit = info;
@@ -428,6 +493,8 @@ export class OmniBot {
         if (s && s.isClosed) {
           this.session = null;
           this.pending.cancelAll();
+          this.working?.abort();
+          this.leaveAbsolute();
           this.deps.audit.write('session', { event: 'closed', reason, sessionId: s.sessionId });
           const resume = s.sessionId ? `\nPara seguir en la laptop:\ncd "${s.projectRoot}"\nclaude --resume ${s.sessionId}` : '';
           await this.outbox.now(`⏹️ Sesión cerrada (${reason}).${resume}`);
@@ -436,6 +503,8 @@ export class OmniBot {
       onPolicy: (toolName, input, decision) => {
         this.deps.audit.write('policy', { toolName, input, decision, level: this.session?.currentLevel ?? this.level });
       },
+      beforeEffect: (toolName, input, decision) => this.beforeEffect(toolName, input, decision),
+      promptContext: () => this.promptContext(),
       askPermission: (req, signal) => this.askPermission(req, signal),
       askQuestions: (qs, signal) => this.askQuestions(qs, signal),
     };
@@ -455,15 +524,18 @@ export class OmniBot {
     const body = [header, `Herramienta: ${req.toolName}`, `Motivo: ${req.reason}`, '', describeInput(req.toolName, req.input), '', `Expira en ${this.deps.config.APPROVAL_TIMEOUT_MIN} min (sin respuesta = rechazo).`].join('\n');
     const kb = new InlineKeyboard().text('✅ Aprobar', `p:${id}:a`).text('❌ Rechazar', `p:${id}:r`).row().text('💬 Rechazar y explicar', `p:${id}:e`);
     this.deps.audit.write('approval_request', { id, toolName: req.toolName, input: req.input, reason: req.reason, sensitive: req.sensitive });
+    // La espera se registra antes de enviar: un clic muy rápido no se pierde.
+    const waiting = this.pending.wait<string>(`p:${id}`, `permiso ${req.toolName}`, this.timeoutMs(), signal);
     await this.outbox.now(body, kb);
-
-    const r = await this.pending.wait<string>(`p:${id}`, `permiso ${req.toolName}`, this.timeoutMs(), signal);
+    const r = await waiting;
     let answer: PermissionAnswer;
     if (!r.ok) {
       answer = r.reason === 'timeout' ? { kind: 'expired' } : { kind: 'cancelled' };
       if (r.reason === 'timeout') await this.outbox.now(`⌛ El permiso de ${req.toolName} expiró: rechazado.`);
     } else if (r.value === 'a') {
-      answer = { kind: 'approve' };
+      const needsCode = req.sensitive && this.deps.store.getTotp() !== null;
+      const confirmed = !needsCode || (await this.askCode(`aprobar ${req.toolName}`, signal));
+      answer = confirmed ? { kind: 'approve' } : { kind: 'reject', explanation: 'no confirmó con el código' };
     } else if (r.value === 'e') {
       const why = await this.waitFreeText('💬 ¿Por qué lo rechazas? (Claude lo leerá)', signal);
       answer = why === null ? { kind: 'reject' } : { kind: 'reject', explanation: why };
@@ -474,13 +546,297 @@ export class OmniBot {
     return answer;
   }
 
-  private async waitFreeText(prompt: string, signal?: AbortSignal): Promise<string | null> {
-    const id = `t:${this.pending.newId()}`;
-    this.freeTextId = id;
-    await this.outbox.now(prompt);
-    const r = await this.pending.wait<string>(id, 'texto libre', this.timeoutMs(), signal);
-    if (this.freeTextId === id) this.freeTextId = null;
-    return r.ok ? r.value : null;
+  private waitFreeText(prompt: string, signal?: AbortSignal, secret = false): Promise<string | null> {
+    const run = this.textLock.then(async () => {
+      if (signal?.aborted) return null;
+      const id = `t:${this.pending.newId()}`;
+      const waiting = this.pending.wait<string>(id, secret ? 'código' : 'texto libre', this.timeoutMs(), signal);
+      this.freeTextId = id;
+      this.freeTextSecret = secret;
+      await this.outbox.now(prompt);
+      const r = await waiting;
+      if (this.freeTextId === id) this.freeTextId = null;
+      return r.ok ? r.value : null;
+    });
+    this.textLock = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Pide el código TOTP. Tras varios fallos seguidos pone el candado. */
+  private async askCode(purpose: string, signal?: AbortSignal): Promise<boolean> {
+    let prompt = `🔑 Código de tu app autenticadora para ${purpose} (o "no" para cancelar):`;
+    for (;;) {
+      const text = await this.waitFreeText(prompt, signal, true);
+      if (text === null || /^no$/i.test(text.trim())) return false;
+      const totp = this.deps.store.getTotp();
+      if (!totp) return false;
+      const counter = verifyTotp(totp.secret, text.replace(/\s/g, ''), totp.lastCounter);
+      if (counter !== null) {
+        this.deps.store.setTotp(totp.secret, counter);
+        this.codeFailures = 0;
+        this.deps.audit.write('security', { event: 'totp_ok', purpose });
+        return true;
+      }
+      this.codeFailures++;
+      this.deps.audit.write('security', { event: 'totp_failed', purpose, failures: this.codeFailures });
+      if (this.codeFailures >= MAX_CODE_FAILURES) {
+        await this.panic('demasiados códigos incorrectos');
+        return false;
+      }
+      prompt = `❌ Código incorrecto o ya usado (${this.codeFailures}/${MAX_CODE_FAILURES}; al llegar al tope me bloqueo). Escribe otro o "no":`;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Checkpoints, verificación y nivel absoluto
+  // -------------------------------------------------------------------------
+
+  /** Lanza una tarea larga sin frenar la recepción de mensajes. */
+  private detach(task: Promise<void>): void {
+    task.catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      this.deps.audit.write('error', { where: 'tarea', message });
+      void this.outbox.now(`⚠️ ${message}`);
+    });
+  }
+
+  private childEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env, OMNICLAUDE: '1' };
+    for (const k of STRIP_ENV) env[k] = undefined;
+    return env;
+  }
+
+  private promptContext(): string {
+    const lines = [`Nivel de control actual: ${this.level}.`];
+    if (this.level === 'absoluto') {
+      lines.push(
+        'Trabajas con mucha autonomía: antes de cada acción relevante (dependencias, borrados, push, scripts) escribe en una o dos líneas sus pros, contras, riesgo y cómo se vuelve atrás.',
+        'El bot crea checkpoints y corre la verificación del proyecto al terminar tu turno; si falla dos veces, devuelve los archivos al inicio del turno.',
+      );
+    }
+    lines.push(...this.notes);
+    this.notes = [];
+    return lines.join('\n');
+  }
+
+  private async beforeEffect(toolName: string, input: Record<string, unknown>, decision: Decision): Promise<string | null> {
+    const problems: string[] = [];
+    const file = typeof input['file_path'] === 'string' ? input['file_path'] : null;
+    // Leer no cambia nada: la copia previa solo hace falta al escribir.
+    if (file && this.project && toolName !== 'Read') {
+      const abs = resolvePath(file, this.project);
+      if (!isInside(abs, this.project)) {
+        try {
+          const copy = await backupFile(abs, join(this.deps.store.dir, 'backups'));
+          if (copy) {
+            this.deps.audit.write('checkpoint', { event: 'backup', file: abs, copy });
+            this.outbox.text(`💾 Copia previa de ${abs}\nen ${copy}`);
+          }
+        } catch (err) {
+          problems.push(errorText(err));
+        }
+      }
+    }
+    const risk = assess(decision);
+    const what = truncate(this.deps.redactor.redact(describeInput(toolName, input)).replace(/\s+/g, ' '), 90);
+    let checkpointId: string | null = null;
+    if (!this.turnGuard) problems.push('la carpeta no es la raíz de un repo git');
+    else {
+      try {
+        checkpointId = (await this.turnGuard.beforeEffect(what, risk !== null)).id;
+      } catch (err) {
+        problems.push(errorText(err));
+      }
+    }
+    if (risk) this.deps.audit.write('risk', { toolName, what, ...risk, checkpointId });
+    if (risk && decision.kind === 'allow' && this.level === 'absoluto' && problems.length === 0) {
+      this.outbox.text(`⚖️ ${what}\nRiesgo ${risk.risk}: ${risk.impact}\nCómo se nota: ${risk.signal}\nVuelta atrás: ${risk.undo}`);
+    }
+    return problems.length > 0 ? problems.join('; ') : null;
+  }
+
+  /** Revisa lo que hizo Claude en el turno (solo en absoluto). */
+  private async reviewTurn(): Promise<void> {
+    const guard = this.turnGuard;
+    const session = this.session;
+    if (!guard || !session || !this.idle()) return;
+    if (this.level !== 'absoluto') {
+      guard.reset();
+      return;
+    }
+    if (!guard.turnStart) return;
+    await this.exclusive(async (signal) => {
+      if (guard.baseline.length > 0) this.outbox.text(`🔎 Verificando: ${guard.baseline.join(', ')}…`);
+      const out = await guard.finish(signal);
+      if (this.session !== session) return;
+      this.deps.audit.write('checkpoint', { event: 'review', outcome: out.kind });
+      const names = 'failed' in out ? out.failed.map((r) => r.script).join(', ') : '';
+      switch (out.kind) {
+        case 'unchanged':
+        case 'cancelled':
+          return;
+        case 'unverified':
+          await this.outbox.now('⚠️ Hubo cambios sin verificación automática (ningún script estaba en verde al activar absoluto). /rollback si algo no te gusta.');
+          return;
+        case 'ok':
+          await this.outbox.now(`✅ Verificación en verde: ${out.results.map((r) => r.script).join(', ')}.`);
+          return;
+        case 'retry': {
+          const tail = this.deps.redactor.redact(failTail(out.failed));
+          await this.outbox.now(`❌ Falló ${names}. Le pido a Claude que lo corrija; si vuelve a fallar, restauro.\n\n${tail}`);
+          session.send(`La verificación automática falló tras tus cambios. Corrígelo sin desactivar ni debilitar los tests. Si no puedes, explica por qué.\n\n${tail}`);
+          return;
+        }
+        case 'branchChanged':
+          await this.outbox.now(`❌ Sigue fallando ${names}. No restauré solo porque cambió la rama. Si quieres volver: /rollback → ${this.when(out.target.createdAt)}`);
+          return;
+        case 'rolledBack':
+          this.notes.push(`La verificación falló dos veces: el bot devolvió los archivos al inicio del turno (${out.changes.length} archivos). Los commits siguen en la rama.`);
+          await this.outbox.now(
+            `↩️ Volvió a fallar ${names}: devolví ${out.changes.length} archivo(s) al inicio del turno.\nLos commits no se tocaron. Para recuperar lo que había: /rollback → ${this.when(out.before.createdAt)}\n\n${failTail(out.failed)}`,
+          );
+          return;
+      }
+    });
+  }
+
+  /** Corre algo que no debe mezclarse con Claude trabajando; al final suelta los mensajes guardados. */
+  private async exclusive(fn: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    const ac = new AbortController();
+    const session = this.session;
+    this.working = ac;
+    try {
+      await fn(ac.signal);
+    } finally {
+      if (this.working === ac) this.working = null;
+      if (this.held.length > 0 && !this.paused && session && this.session === session && !session.isClosed) {
+        const text = this.held.join('\n\n');
+        this.held = [];
+        session.send(text);
+      }
+    }
+  }
+
+  private idle(): boolean {
+    return !this.working && !(this.session?.busy ?? false) && (this.session?.runningAgents ?? 0) === 0;
+  }
+
+  private when(d: Date): string {
+    return d.toLocaleString('es-PE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  private absoluteBlocker(): string | null {
+    if (!this.session || !this.project) return 'Primero /conectar.';
+    if (!this.turnGuard) return 'Absoluto necesita que la carpeta sea la raíz de un repo git (para los checkpoints).';
+    if (!this.deps.store.getTotp()) return '🔒 Falta configurar el código. En la laptop: pnpm totp';
+    if (!this.idle()) return 'Claude está trabajando. Espera a que termine (o /pausa) y repite.';
+    return null;
+  }
+
+  private async activateAbsolute(): Promise<void> {
+    const { config, audit } = this.deps;
+    const blocker = this.absoluteBlocker();
+    const session = this.session;
+    const guard = this.turnGuard;
+    const dir = this.project;
+    if (blocker !== null || !session || !guard || !dir) {
+      await this.outbox.now(blocker ?? 'No disponible.');
+      return;
+    }
+    if (!(await this.askCode(`activar "absoluto" en ${dir}`))) {
+      await this.outbox.now('Absoluto no se activó.');
+      return;
+    }
+    if (this.session !== session || !this.idle()) {
+      await this.outbox.now('La sesión cambió o Claude está trabajando. Repite /nivel absoluto.');
+      return;
+    }
+    await this.exclusive(async (signal) => {
+      const scripts = availableChecks(dir, config.ABSOLUTE_CHECKS);
+      let red: CheckResult[] = [];
+      guard.reset();
+      guard.baseline = [];
+      if (scripts.length > 0) {
+        await this.outbox.now(`🔎 Compruebo el punto de partida: ${scripts.join(', ')}…`);
+        const results = await runChecks(dir, scripts, this.childEnv(), config.CHECK_TIMEOUT_MIN * 60_000, signal);
+        guard.baseline = results.filter((r) => r.ok).map((r) => r.script);
+        red = results.filter((r) => !r.ok);
+      }
+      if (signal.aborted || this.session !== session || session.isClosed) return;
+      this.level = 'absoluto';
+      session.setLevel('absoluto');
+      this.absoluteUntil = new Date(Date.now() + config.ABSOLUTE_MAX_MIN * 60_000);
+      this.absoluteTimer = setTimeout(() => {
+        this.leaveAbsolute();
+        void this.outbox.now('⏱️ Terminó el tiempo de absoluto: volví a intermedio.');
+      }, config.ABSOLUTE_MAX_MIN * 60_000);
+      audit.write('security', { event: 'absolute_on', dir, baseline: guard.baseline });
+      const lines = [`🚀 Nivel absoluto por ${config.ABSOLUTE_MAX_MIN} min en ${dir}.`];
+      lines.push(guard.baseline.length > 0 ? `Verifico tras cada turno: ${guard.baseline.join(', ')}.` : '⚠️ Sin scripts en verde: habrá checkpoints, pero no verificación automática.');
+      if (red.length > 0) lines.push(`Ya fallaban y no los tomo en cuenta: ${red.map((r) => r.script).join(', ')}.`);
+      await this.outbox.now(lines.join('\n'));
+    });
+  }
+
+  /** Vuelve a intermedio si estaba en absoluto. */
+  private leaveAbsolute(): void {
+    if (this.absoluteTimer) clearTimeout(this.absoluteTimer);
+    this.absoluteTimer = null;
+    this.absoluteUntil = null;
+    if (this.level !== 'absoluto') return;
+    this.level = 'intermedio';
+    this.session?.setLevel('intermedio');
+    this.deps.audit.write('security', { event: 'absolute_off' });
+  }
+
+  private async cmdRollback(): Promise<void> {
+    const list = this.turnGuard ? (await this.turnGuard.store.list()).slice(0, 8) : [];
+    if (list.length === 0) {
+      await this.outbox.now(this.turnGuard ? 'Este proyecto aún no tiene puntos de restauración.' : 'No hay checkpoints: conecta un proyecto con git.');
+      return;
+    }
+    const kb = new InlineKeyboard();
+    for (const c of list) kb.text(`${this.when(c.createdAt)} · ${truncate(c.label, 36)}`, `b:${c.id}`).row();
+    await this.outbox.now('↩️ ¿A qué punto vuelvo? Cada uno es el estado justo antes de esa acción. Primero te muestro qué cambiaría.', kb);
+  }
+
+  private async previewRollback(id: string): Promise<void> {
+    const store = this.turnGuard?.store;
+    const target = await store?.get(id);
+    if (!store || !target) {
+      await this.outbox.now('Ese punto ya no existe en este proyecto.');
+      return;
+    }
+    const changes = await store.preview(target);
+    if (changes.length === 0) {
+      await this.outbox.now('Los archivos ya están igual que en ese punto.');
+      return;
+    }
+    const branch = this.project ? (readBranch(this.project) ?? '') : '';
+    const lines = [`↩️ Volver al ${this.when(target.createdAt)} cambia ${changes.length} archivo(s):`, listChanges(changes)];
+    if (branch !== target.branch) lines.push(`⚠️ Ese punto es de la rama "${target.branch}" y ahora estás en "${branch}".`);
+    lines.push('Los commits no se tocan. Antes guardo el estado actual, así que se puede deshacer.');
+    await this.outbox.now(lines.join('\n\n'), new InlineKeyboard().text('↩️ Volver', `y:${id}`).text('Cancelar', 'n:0'));
+  }
+
+  private async applyRollback(id: string): Promise<void> {
+    if (!this.idle()) {
+      await this.outbox.now('Claude está trabajando. Usa /pausa y repite /rollback.');
+      return;
+    }
+    await this.exclusive(async () => {
+      const guard = this.turnGuard;
+      const target = await guard?.store.get(id);
+      if (!guard || !target) {
+        await this.outbox.now('Ese punto ya no existe en este proyecto.');
+        return;
+      }
+      const { before, changes } = await guard.store.restore(target);
+      guard.reset();
+      this.notes.push(`El dueño devolvió ${changes.length} archivo(s) del proyecto a un punto anterior con /rollback: vuelve a leerlos antes de editar.`);
+      this.deps.audit.write('checkpoint', { event: 'rollback', target: id, before: before.id, files: changes.length });
+      await this.outbox.now(`✅ Listo: ${changes.length} archivo(s) restaurados. Para deshacerlo: /rollback → ${this.when(before.createdAt)}`);
+    });
   }
 
   private async askQuestions(questions: Question[], signal: AbortSignal): Promise<Record<string, string> | null> {
@@ -547,7 +903,7 @@ export class OmniBot {
     const lines = [
       `📊 Estado`,
       `Proyecto: ${this.project ?? '—'}`,
-      `Nivel: ${this.level}${this.paused ? ' · ⏸️ en pausa' : ''}`,
+      `Nivel: ${this.level}${this.absoluteUntil ? ` (${Math.max(0, -minutesSince(this.absoluteUntil))} min más)` : ''}${this.paused ? ' · ⏸️ en pausa' : ''}`,
     ];
     if (s) {
       lines.push(
@@ -557,6 +913,8 @@ export class OmniBot {
         `Costo estimado (no se cobra con suscripción): $${s.costUsd.toFixed(2)}`,
       );
     }
+    if (this.working) lines.push('🔎 Verificando o restaurando el proyecto');
+    lines.push(AWAKE_TEXT[this.deps.awake.state]);
     const pend = this.pending.list();
     lines.push(pend.length ? `Pendientes: ${pend.map((p) => `${p.label} (${p.ageSec}s)`).join(', ')}` : 'Pendientes: ninguno');
     lines.push(this.usageLine());
@@ -576,17 +934,20 @@ export class OmniBot {
   private async cmdLevel(arg: string): Promise<void> {
     const wanted = arg.toLowerCase().replace('á', 'a');
     if (!wanted) {
-      await this.outbox.now(`Nivel actual: ${this.level}. Opciones: ${ENABLED_LEVELS.join(', ')}.`);
+      await this.outbox.now(`Nivel actual: ${this.level}. Opciones: ${LEVELS.join(', ')}.`);
       return;
     }
     if (!LEVELS.includes(wanted as Level)) {
-      await this.outbox.now(`Nivel desconocido. Opciones: ${ENABLED_LEVELS.join(', ')}.`);
+      await this.outbox.now(`Nivel desconocido. Opciones: ${LEVELS.join(', ')}.`);
       return;
     }
-    if (!ENABLED_LEVELS.includes(wanted as Level)) {
-      await this.outbox.now('🔒 "absoluto" llega en la etapa 2 (con checkpoints y código TOTP).');
+    if (wanted === 'absoluto') {
+      // Espera un código: no puede frenar la recepción de mensajes.
+      if (this.level === 'absoluto') await this.outbox.now('Ya estás en absoluto.');
+      else this.detach(this.activateAbsolute());
       return;
     }
+    this.leaveAbsolute();
     this.level = wanted as Level;
     this.session?.setLevel(this.level);
     this.deps.audit.write('command', { cmd: 'nivel', level: this.level });
@@ -713,6 +1074,20 @@ type RateInfoWithWindows = SDKRateLimitInfo & { unifiedWindows?: Record<string, 
 function windowUtil(info: SDKRateLimitInfo): number | undefined {
   const w = (info as RateInfoWithWindows).unifiedWindows;
   return info.utilization ?? (info.rateLimitType ? w?.[info.rateLimitType]?.utilization : undefined);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Salida final de los scripts que fallaron. */
+function failTail(failed: CheckResult[]): string {
+  return failed.map((r) => `── ${r.script}\n${r.tail.slice(-900)}`).join('\n\n');
+}
+
+function listChanges(changes: Change[]): string {
+  const shown = changes.slice(0, 15).map((c) => `${c.action === 'delete' ? '🗑️ borra' : '♻️ restaura'} ${c.path}`);
+  return changes.length > 15 ? `${shown.join('\n')}\n… y ${changes.length - 15} más` : shown.join('\n');
 }
 
 function pct(u: number | undefined): string {
