@@ -1,5 +1,8 @@
 # CHANGELOG
 
+## 2026-12-24 — Etapa 4 anotada
+- ADR 0005 (aplazado): opciones para recibir archivos y capturas sin que Telegram los lea. Sin cambios en el bot.
+
 ## 2026-12-24 — Reglas en un solo lugar (ADR 0004)
 - `.omniclaude/reglas.json` reúne negocio, proyectos, ramas, prohibiciones, permisos, topes y horarios. Reemplaza a
   `projects.json` y a casi todo `.env`. Sin reglas válidas el bot no arranca.

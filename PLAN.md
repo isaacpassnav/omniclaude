@@ -90,6 +90,14 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
 - [x] `reglas.example.json`, README y tests.
 
 ## Etapa 4 — Más adelante (solo anotado)
+Meta: usar la laptop desde el celular como si se estuviera delante. En este orden:
+1. **Canal privado** para lo que no debe leer Telegram. Aplazado: opciones y cómo retomarlo en el ADR 0005.
+2. Recibir archivos y capturas, y mandarle fotos o documentos. Depende del 1.
+3. Modo laptop: una sesión sin proyecto, en las carpetas que autoricen las reglas.
+4. Notas de voz.
+5. Manejar programas con ventanas: lo más delicado, al final.
+
+Otras ideas:
 - Varios runners / escalabilidad.
 - Integración con el lanzador nocturno (`medex/scripts/omniclaude.ps1`).
 - Métricas de uso y costo.
