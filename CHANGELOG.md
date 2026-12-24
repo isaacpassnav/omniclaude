@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 2026-12-24 — Pendientes de la etapa 1
+- Tope de costo estimado por sesión (`MAX_SESSION_USD`, 20): Claude termina su tarea y luego se pregunta; a 1,5
+  veces el tope se corta y se guarda un handoff en la memoria del proyecto.
+- Abrir un proyecto sin registrar pide el código TOTP; `extraRoots` permite repos de otras carpetas.
+- Límite de uso del plan: corta el turno, guarda los mensajes y avisa cuando se libera.
+- Bloqueo de madrugada (`NIGHT_LOCK`, de 1:00 a 6:00): pide el código TOTP antes de obedecer.
+- Hook pre-push propio en los repos sin hooks: Claude no puede subir a ramas protegidas.
+- Arreglo: la pausa por límite de uso solo funcionaba la primera vez y no cortaba los reintentos.
+
 ## 2026-12-23 — Etapa 3 (multiproyecto y resiliencia)
 - Registro de proyectos con ramas protegidas y reglas propias; `/proyectos`.
 - Una sola sesión activa: `/nueva` ya no corta a Claude si está trabajando.

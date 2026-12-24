@@ -8,7 +8,8 @@
 | Cómo estaba la laptop | Qué tienes que hacer |
 |---|---|
 | Suspendida (tapa cerrada) | Abrirla y enchufarla. El bot sigue vivo y se reconecta. |
-| Apagada, hibernada o reiniciada | Encenderla e **iniciar sesión en Windows** una vez. El bot arranca solo. |
+| Apagada o reiniciada | Encenderla y esperar el 🟢. Windows suele iniciar tu sesión solo, con la pantalla bloqueada, y el bot arranca detrás. |
+| No llegó el 🟢 en unos 2 minutos | Poner tu PIN una vez: esa vez Windows no inició la sesión solo. |
 | Encendida, pero el bot se había caído | Nada: revive solo en 5 minutos como máximo. |
 
 Déjala con la **tapa abierta** y enchufada: cerrarla la suspende. La pantalla se puede bloquear (`Win + L`).
@@ -50,11 +51,27 @@ Funciona igual en cmd, PowerShell, Git Bash y la terminal de VS Code:
 ### 6. Vuelvo a la laptop
 `/soltar` cierra la sesión del bot y te da el `claude --resume <id>` para seguir en la terminal.
 
+## Pausas automáticas
+- **Costo:** al pasar `MAX_SESSION_USD` estimados (20 por defecto) Claude **termina su tarea** y después el bot
+  pregunta: Seguir, Guardar avance y cerrar, o Cerrar. Si llega a 1,5 veces el tope sin terminar (30), la corta,
+  Claude deja un handoff en su memoria del proyecto y la sesión queda en pausa.
+  Con la suscripción no se cobra: es un freno por si Claude se descontrola.
+- **Límite de uso del plan:** corta el turno, guarda tus mensajes y te avisa cuando se libera.
+
+## Bloqueo de madrugada
+De **1:00 a 6:00** (`NIGHT_LOCK` en `.env`) el bot pide tu código antes de obedecer. Lo pones una vez y vale
+hasta que termina la franja o se reinicia el bot; después ejecuta lo que habías pedido.
+`/pausa`, `/stop` y `/panico` funcionan siempre sin código. Las tareas que ya estaban en curso siguen.
+
 ## Lo que no se puede hacer desde el celular
 - **Encender el bot si la laptop está apagada, suspendida o sin internet.** El bot vive en la laptop:
   si está apagado, no hay nadie que escuche tu mensaje.
 - **Encenderlo después de `omni stop`** o quitar el candado de `/panico`. Es a propósito.
 - Lo que escribas con el bot apagado no se procesa: al volver te dice cuántos mensajes llegaron.
+
+## Qué proyectos se pueden abrir
+- **⭐ Registrados** en `projects.json`: se abren directo.
+- **🔑 Los demás** de `D:\workDev`, y los repos git de `extraRoots` (tu Escritorio): piden tu código cada vez.
 
 ## Registrar un proyecto
 En la laptop, edita `.omniclaude/projects.json` (modelo: `projects.example.json`), usa rutas con `/` y

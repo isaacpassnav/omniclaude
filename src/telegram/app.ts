@@ -11,6 +11,7 @@ import type { AppConfig } from '../config/env.js';
 import type { AuditLog } from '../audit/audit.js';
 import { parseDotEnv, type Redactor } from '../security/redact.js';
 import { RateGuard } from '../security/guard.js';
+import { nightEnd } from '../security/night.js';
 import { verifyTotp } from '../security/totp.js';
 import { backupFile, CheckpointStore, type Change } from '../checkpoint/checkpoint.js';
 import { TurnGuard } from '../checkpoint/turnGuard.js';
@@ -19,6 +20,7 @@ import { assess } from '../policy/risk.js';
 import type { AwakeState, KeepAwake } from '../system/keepAwake.js';
 import type { SavedSession, StateStore } from '../state/store.js';
 import type { Project, ProjectRegistry } from '../projects/registry.js';
+import { ensurePushGuard } from '../projects/pushGuard.js';
 import { createWorktree } from '../projects/worktree.js';
 import { assertUnchanged, executeMerge, MergeError, planMerge } from '../projects/merge.js';
 import { PendingRegistry } from '../bridge/pending.js';
@@ -26,6 +28,7 @@ import { LEVELS, type Decision, type Level } from '../policy/types.js';
 import { isProtectedBranch } from '../policy/branches.js';
 import { isInside, resolvePath } from '../policy/paths.js';
 import {
+  claudeMemoryDir,
   ClaudeSession,
   readBranch,
   type PermissionAnswer,
@@ -71,7 +74,19 @@ const STRIP_ENV = ['TELEGRAM_TOKEN', 'WORKDEV_ROOT', 'DEFAULT_LEVEL', 'APPROVAL_
 const MAX_CODE_FAILURES = 5;
 /** Código de salida que le pide al lanzador volver a levantar el bot. */
 export const RESTART_CODE = 10;
+/** Lo que frena al bot no pide código de madrugada. */
+const BRAKE_RE = /^\/(panico|stop|pausa)(@\w+)?(\s|$)/i;
+/** Tiempo en que un código ya aceptado sirve también para abrir un proyecto. */
+const CODE_REUSE_MS = 120_000;
+/** Pasado el tope de costo, cuánto más (fracción del tope) puede gastar Claude para terminar. */
+const COST_GRACE = 0.5;
+/** Cuánto puede gastar (fracción del tope) guardando el avance. */
+const SAVE_BUDGET = 0.25;
 const TICK_MS = 5_000;
+/** Cada cuánto se consulta el costo mientras Claude trabaja. */
+const COST_POLL_MS = 60_000;
+/** Margen tras la hora anunciada para dar el límite por liberado. */
+const LIMIT_GRACE_MS = 60_000;
 /** Un hueco así entre dos latidos solo se explica porque la laptop se suspendió. */
 const SUSPEND_GAP_MS = 90_000;
 
@@ -126,6 +141,21 @@ export class OmniBot {
   private freeTextId: string | null = null;
   private lastRateLimit: SDKRateLimitInfo | null = null;
   private warnedWindows = new Set<string>();
+  /** Límite de uso vigente: cuándo se libera (ms). */
+  private limitUntil: number | null = null;
+  /** Costo al que la sesión vuelve a pedir permiso para seguir. */
+  private costStop = 0;
+  private lastCost = 0;
+  private lastCostPoll = 0;
+  private costPollFailed = false;
+  /** Ya se avisó que se pasó el tope y se deja terminar la tarea. */
+  private costNoticed = false;
+  /** Se cortó el turno por costo: al terminar se guarda el avance. */
+  private cutting = false;
+  /** Claude está escribiendo el handoff; al acabar se pausa o se cierra. */
+  private saving: { then: 'pause' | 'close'; since: number; ceiling: number } | null = null;
+  /** Identifica los botones Seguir/Cerrar vigentes. */
+  private resumeToken: string | null = null;
   private projectListing: string[] = [];
   private resumeListing: string[] = [];
   private lastOptions: string[] = [];
@@ -138,6 +168,10 @@ export class OmniBot {
   /** Una sola espera de texto a la vez. */
   private textLock: Promise<unknown> = Promise.resolve();
   private codeFailures = 0;
+  /** Fin de la franja nocturna ya desbloqueada con código. */
+  private nightUnlocked: Date | null = null;
+  private nightAsking = false;
+  private lastCodeAt = 0;
   private turnGuard: TurnGuard | null = null;
   /** Verificación o restauración en curso: los mensajes se guardan hasta que termine. */
   private working: AbortController | null = null;
@@ -181,7 +215,7 @@ export class OmniBot {
   private async announce(missed: number): Promise<void> {
     const saved = this.deps.store.getSession();
     const lost = missed > 0 ? `\n📭 Llegaron ${missed} mensaje(s) con el bot apagado y no los procesé: repítelos si hacen falta.` : '';
-    const usable = saved && this.owner !== null && isInside(saved.dir, this.deps.config.WORKDEV_ROOT) && existsSync(saved.dir);
+    const usable = saved && this.owner !== null && this.deps.registry.isAllowed(saved.dir) && existsSync(saved.dir);
     if (usable) await this.restore(saved, lost);
     else await this.outbox.now(`🟢 omniclaude encendido. /conectar para empezar.${lost}`);
     this.lastTick = Date.now();
@@ -200,6 +234,7 @@ export class OmniBot {
     });
     this.restored = this.session;
     this.paused = saved.paused;
+    this.limitUntil = saved.limitUntil;
     const lines = ['🟢 El bot se reinició y reabrí tu sesión. Claude no hará nada hasta que se lo digas.'];
     if (saved.busy) lines.push('Estaba trabajando: el turno quedó a medias.');
     if (saved.pending.length > 0) lines.push(`Caducó lo que esperaba tu respuesta: ${saved.pending.join('; ')}. Si continúas, Claude lo vuelve a pedir.`);
@@ -220,6 +255,14 @@ export class OmniBot {
     }
     this.pending.expireOverdue();
     if (this.absoluteUntil && now >= this.absoluteUntil.getTime()) this.expireAbsolute();
+    if (this.limitUntil !== null && now >= this.limitUntil + LIMIT_GRACE_MS) {
+      this.limitUntil = null;
+      if (this.session && this.paused) void this.outbox.now('🔋 Ya se liberó el límite de uso. ¿Sigo?', this.resumeKeyboard());
+    }
+    if (now - this.lastCostPoll >= COST_POLL_MS) {
+      this.lastCostPoll = now;
+      this.detach(this.pollCost());
+    }
     this.persist();
     try {
       this.deps.store.setHeartbeat(this.lastContact);
@@ -243,6 +286,7 @@ export class OmniBot {
             paused: this.paused,
             busy: s.busy || s.runningAgents > 0,
             pending: this.pending.list().map((p) => p.label),
+            limitUntil: this.limitUntil,
           }
         : null;
     const json = JSON.stringify(saved);
@@ -303,6 +347,12 @@ export class OmniBot {
         await this.panic('detector de abuso: demasiados mensajes por minuto');
         return;
       }
+      const end = this.nightLock();
+      if (end && !this.passesNightLock(ctx.message?.text)) {
+        if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: '🌙 Primero el código.' }).catch(() => undefined);
+        if (!this.nightAsking) this.detach(this.askNightCode(end, next));
+        return;
+      }
       await next();
     });
 
@@ -341,6 +391,39 @@ export class OmniBot {
     });
   }
 
+  /** Fin de la franja nocturna si ahora hace falta el código, o null. Sin TOTP configurado no hay qué pedir. */
+  private nightLock(): Date | null {
+    const now = new Date();
+    if (this.nightUnlocked && now < this.nightUnlocked) return null;
+    return this.deps.store.getTotp() ? nightEnd(now, this.deps.config.NIGHT_LOCK) : null;
+  }
+
+  /** De madrugada solo pasan los frenos y el propio código. */
+  private passesNightLock(text: string | undefined): boolean {
+    if (text === undefined) return false;
+    return BRAKE_RE.test(text) || (this.freeTextId !== null && this.freeTextSecret && !text.startsWith('/'));
+  }
+
+  /** Pide el código y, si es correcto, ejecuta lo que había quedado retenido. */
+  private async askNightCode(end: Date, resume: () => Promise<void>): Promise<void> {
+    this.nightAsking = true;
+    try {
+      // Una respuesta de texto a medias bloquearía el pedido del código.
+      if (this.freeTextId !== null && !this.freeTextSecret) this.pending.cancel(this.freeTextId);
+      this.deps.audit.write('security', { event: 'night_lock' });
+      const until = end.toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' });
+      if (!(await this.askCode(`usar el bot de madrugada (vale hasta las ${until})`))) {
+        await this.outbox.now('🌙 Sigue bloqueado: no hice lo que pediste. Sin código solo funcionan /pausa, /stop y /panico.');
+        return;
+      }
+      this.nightUnlocked = end;
+    } finally {
+      this.nightAsking = false;
+    }
+    await this.outbox.now('🌙 Desbloqueado.');
+    await resume();
+  }
+
   private foreign(ctx: Context, what: string): void {
     const chat = ctx.chat?.id ?? '?';
     const user = ctx.from?.username ?? ctx.from?.id ?? '?';
@@ -377,6 +460,11 @@ export class OmniBot {
     if (this.paused) {
       this.held.push(text);
       await this.outbox.now(`⏸️ En pausa: guardé tu mensaje (${this.held.length}). /seguir para enviarlo.`);
+      return;
+    }
+    if (this.saving || this.cutting) {
+      this.held.push(text);
+      await this.outbox.now('💾 Estoy guardando el avance: retuve tu mensaje.');
       return;
     }
     if (this.working) {
@@ -419,6 +507,14 @@ export class OmniBot {
         else if (b === 'w') this.detach(this.openInWorktree(p.project, p.task));
         else await this.outbox.now('Cancelado: no abrí nada.');
       }
+    } else if (kind === 'g') {
+      if (a === this.resumeToken && this.session) {
+        accepted = true;
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
+        if (b === 's') await this.cmdResumeWork();
+        else if (b === 'v') await this.saveProgress('close');
+        else await this.cmdStop();
+      }
     } else if (kind === 's') {
       const s = this.restored;
       this.restored = null;
@@ -458,11 +554,14 @@ export class OmniBot {
     const { registry, config } = this.deps;
     const root = config.WORKDEV_ROOT;
     const registered = registry.projects.filter((p) => existsSync(p.path));
-    const others = readdirSync(root)
-      .filter((n) => !n.startsWith('.') && statSync(join(root, n)).isDirectory())
-      .sort((x, y) => x.localeCompare(y))
-      .map((n) => registry.forPath(join(root, n)))
-      .filter((p) => !p.registered);
+    const folders = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+        .map((e) => join(dir, e.name))
+        .sort((x, y) => x.localeCompare(y));
+    // De las raíces extra solo se ofrecen repos git: el resto son carpetas personales.
+    const extra = registry.extraRoots.filter((d) => existsSync(d)).flatMap((d) => folders(d).filter((f) => existsSync(join(f, '.git'))));
+    const others = [...folders(root), ...extra].map((f) => registry.forPath(f)).filter((p) => !p.registered);
     return [...registered, ...others].slice(0, 40);
   }
 
@@ -471,7 +570,7 @@ export class OmniBot {
     if (name) {
       const match = projects.find((p) => p.name.toLowerCase() === name.toLowerCase());
       if (!match) {
-        await this.outbox.now(`No encontré "${name}" en ${this.deps.config.WORKDEV_ROOT}.`);
+        await this.outbox.now(`No encontré "${name}". /conectar muestra lo que puedo abrir.`);
         return;
       }
       await this.connect(match, task);
@@ -480,10 +579,10 @@ export class OmniBot {
     this.projectListing = projects.map((p) => p.path);
     const kb = new InlineKeyboard();
     projects.forEach((p, i) => {
-      kb.text(p.registered ? `⭐ ${p.name}` : p.name, `c:${i}`);
+      kb.text(p.registered ? `⭐ ${p.name}` : `🔑 ${truncate(p.name, 30)}`, `c:${i}`);
       if (i % 2 === 1) kb.row();
     });
-    await this.outbox.now('📂 ¿Qué proyecto abro?', kb);
+    await this.outbox.now('📂 ¿Qué proyecto abro?\n⭐ registrado · 🔑 pide tu código', kb);
   }
 
   private async cmdNew(args: string): Promise<void> {
@@ -507,11 +606,35 @@ export class OmniBot {
       await this.outbox.now(blocker);
       return;
     }
-    const dir = project.path;
-    if (!isInside(dir, this.deps.config.WORKDEV_ROOT) || !existsSync(dir)) {
-      await this.outbox.now('Esa carpeta no existe o no está dentro de la raíz permitida.');
+    if (!this.deps.registry.isAllowed(project.path) || !existsSync(project.path)) {
+      await this.outbox.now('Esa carpeta no existe o no está dentro de las raíces permitidas.');
       return;
     }
+    // Esperar el código no puede frenar la recepción de mensajes: es uno de ellos.
+    if (project.registered) await this.prepare(project, task);
+    else this.detach(this.unlockAndPrepare(project, task));
+  }
+
+  /** Lo que no está en projects.json se abre solo con el código TOTP. */
+  private async unlockAndPrepare(project: Project, task: string): Promise<void> {
+    if (!this.deps.store.getTotp()) {
+      await this.outbox.now(`🔒 ${project.name} no está registrado y abrirlo pide código. En la laptop: omni totp`);
+      return;
+    }
+    // Un código recién aceptado (p. ej. el de madrugada) vale también para esto: no se puede repetir.
+    if (Date.now() - this.lastCodeAt > CODE_REUSE_MS && !(await this.askCode(`abrir ${project.name} (no registrado)`))) {
+      await this.outbox.now('No abrí nada.');
+      return;
+    }
+    this.deps.audit.write('security', { event: 'unregistered_open', dir: project.path });
+    const blocker = this.switchBlocker();
+    if (blocker) await this.outbox.now(blocker);
+    else await this.prepare(project, task);
+  }
+
+  /** Abre el proyecto; si tiene cambios sin commit, primero pregunta cómo. */
+  private async prepare(project: Project, task: string): Promise<void> {
+    const dir = project.path;
     const dirty = gitDirtyCount(dir);
     if (dirty > 0 && (await new CheckpointStore(dir).isSupported())) {
       const id = this.pending.newId();
@@ -578,6 +701,13 @@ export class OmniBot {
     this.restored = null;
     this.paused = false;
     this.held = [];
+    this.limitUntil = null;
+    this.resumeToken = null;
+    this.costStop = this.deps.config.MAX_SESSION_USD;
+    this.lastCost = 0;
+    this.costNoticed = false;
+    this.cutting = false;
+    this.saving = null;
     for (const d of new Set([dir, project.path])) this.loadProjectSecrets(d);
 
     const { config } = this.deps;
@@ -618,7 +748,23 @@ export class OmniBot {
     if (isProtectedBranch(branch, project.baseBranch, project.protectedBranches)) lines.push(`⚠️ Estás en ${branch ?? ''} (protegida): Claude creará una rama de trabajo antes de cambiar algo.`);
     if (!hasGit) lines.push('⚠️ No es la raíz de un repo git: aquí no hay checkpoints, /rollback ni nivel absoluto.');
     if (dirty > 0) lines.push(`⚠️ Hay ${dirty} archivo(s) con cambios sin commit.`);
+    if (hasGit) lines.push(...(await this.guardPush(project, dir)));
     await this.outbox.now(lines.join('\n'));
+  }
+
+  /** Pone el hook pre-push si falta. Devuelve avisos para el dueño. */
+  private async guardPush(project: Project, dir: string): Promise<string[]> {
+    try {
+      const status = await ensurePushGuard(dir, [project.baseBranch, ...project.protectedBranches], this.gitEnv());
+      if (status === 'present') return [];
+      this.deps.audit.write('security', { event: 'push_guard', dir, status });
+      return status === 'installed'
+        ? ['🛡️ Protegí el repo: aunque algo falle en el bot, Claude no puede subir a las ramas protegidas. A ti no te afecta.']
+        : ['ℹ️ El repo tiene sus propios hooks y no los toqué: los push a ramas protegidas los bloquea solo el bot.'];
+    } catch (err) {
+      this.deps.audit.write('error', { where: 'pre-push', message: errorText(err) });
+      return [`⚠️ No pude instalar la protección de push: ${errorText(err)}`];
+    }
   }
 
   /** Registra los valores de los .env del proyecto en el redactor (nunca se envían). */
@@ -689,24 +835,37 @@ export class OmniBot {
       onTurnEnd: async (info) => {
         const quiet = this.quietTurn;
         this.quietTurn = false;
-        if (quiet && !info.isError) return;
+        this.trackCost(info.costUsd);
+        if (this.cutting) {
+          this.cutting = false;
+          await this.saveProgress('pause');
+          return;
+        }
+        if (this.saving) {
+          await this.finishSaving(this.saving);
+          return;
+        }
+        // Un corte pedido por la pausa ya se avisó, y los /comandos no se anuncian.
+        const silent = info.isError ? this.paused : quiet;
         const secs = Math.round(info.durationMs / 1000);
-        await this.outbox.now(info.isError ? `⚠️ El turno terminó con error (${info.subtype}) tras ${secs} s.` : `🏁 Listo (${secs} s).`);
-        if (!info.isError) this.detach(this.reviewTurn());
+        if (!silent) await this.outbox.now(info.isError ? `⚠️ El turno terminó con error (${info.subtype}) tras ${secs} s.` : `🏁 Listo (${secs} s).`);
+        this.detach(this.settleTurn(!quiet && !info.isError));
       },
       onRateLimit: async (info) => {
         this.lastRateLimit = info;
-        const key = `${info.rateLimitType ?? '?'}:${info.status}`;
-        if (info.status === 'allowed' || this.warnedWindows.has(key)) return;
-        this.warnedWindows.add(key);
-        const reset = info.resetsAt ? new Date(info.resetsAt * 1000).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }) : '?';
+        if (info.status === 'allowed') return;
         if (info.status === 'rejected') {
-          this.paused = true;
-          await this.outbox.now(`🛑 Llegaste al límite de uso (${info.rateLimitType ?? '?'}). Pausé la sesión; se libera a las ${reset}. /seguir después.`);
-        } else {
-          await this.outbox.now(`⚠️ Cerca del límite de uso (${info.rateLimitType ?? '?'}, ${pct(windowUtil(info))}). Se reinicia a las ${reset}.`);
+          await this.pauseForLimit(info.rateLimitType, info.resetsAt);
+          return;
         }
+        // Un aviso por ventana: al reiniciarse el límite se vuelve a avisar.
+        const key = `${info.rateLimitType ?? '?'}:${info.resetsAt ?? 0}`;
+        if (this.warnedWindows.has(key)) return;
+        this.warnedWindows.add(key);
+        const reset = info.resetsAt ? this.resetTime(info.resetsAt * 1000) : 'hora desconocida';
+        await this.outbox.now(`⚠️ Cerca del límite de uso (${limitName(info.rateLimitType)}, ${pct(windowUtil(info))}). Se reinicia: ${reset}.`);
       },
+      onUsageLimit: (type, resetsAt) => this.pauseForLimit(type, resetsAt),
       onClosed: async (reason) => {
         const s = this.session;
         if (s && s.isClosed) {
@@ -731,6 +890,139 @@ export class OmniBot {
   }
 
   // -------------------------------------------------------------------------
+  // Topes: costo y límite de uso
+  // -------------------------------------------------------------------------
+
+  private resumeKeyboard(offerSave = false): InlineKeyboard {
+    this.resumeToken = this.pending.newId();
+    const kb = new InlineKeyboard().text('▶️ Seguir', `g:${this.resumeToken}:s`);
+    if (offerSave) kb.text('💾 Guardar avance y cerrar', `g:${this.resumeToken}:v`).row();
+    return kb.text('⏹️ Cerrar sesión', `g:${this.resumeToken}:x`);
+  }
+
+  private resetTime(ms: number): string {
+    return new Date(ms).toLocaleString('es-PE', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  }
+
+  /** Corta el turno: si no, Claude Code se queda reintentando hasta que se libere el límite. */
+  private async pauseForLimit(type: string | undefined, resetsAt: number | undefined): Promise<void> {
+    const session = this.session;
+    if (!session) return;
+    // El mismo límite llega varias veces (evento y reintentos): se avisa una sola.
+    if (this.paused && this.limitUntil !== null) return;
+    this.paused = true;
+    this.limitUntil = resetsAt ? resetsAt * 1000 : null;
+    this.persist();
+    this.deps.audit.write('session', { event: 'usage_limit', type, resetsAt });
+    await session.interrupt();
+    if (resetsAt) await this.outbox.now(`🛑 Llegaste al límite de uso (${limitName(type)}). Pausé la sesión y guardo tus mensajes.\nSe libera: ${this.resetTime(resetsAt * 1000)}. Te aviso para seguir.`);
+    else await this.outbox.now(`🛑 Llegaste al límite de uso (${limitName(type)}). Pausé la sesión. No sé cuándo se libera: mira /usage.`, this.resumeKeyboard());
+  }
+
+  /** Consulta el costo a mitad de turno, para frenar también una tarea larga. */
+  private async pollCost(): Promise<void> {
+    const session = this.session;
+    if (!session || this.paused || (!session.busy && session.runningAgents === 0)) return;
+    let cost: number;
+    try {
+      cost = await session.refreshCost();
+    } catch (err) {
+      // Sin consulta a mitad de turno queda el control al final de cada turno.
+      if (!this.costPollFailed) this.deps.audit.write('error', { where: 'costo', message: errorText(err) });
+      this.costPollFailed = true;
+      return;
+    }
+    if (this.session === session) await this.checkCostLive(session, cost);
+  }
+
+  private trackCost(cost: number): void {
+    if (cost < this.lastCost) {
+      this.costStop = this.deps.config.MAX_SESSION_USD; // /clear reinicia la cuenta
+      this.costNoticed = false;
+    }
+    this.lastCost = cost;
+  }
+
+  /** A mitad de turno: pasado el tope deja terminar, y solo corta si el gasto sigue creciendo. */
+  private async checkCostLive(session: SessionLike, cost: number): Promise<void> {
+    this.trackCost(cost);
+    if (this.saving) {
+      if (cost >= this.saving.ceiling) await session.interrupt(); // el fin de turno cierra el guardado
+      return;
+    }
+    if (this.paused || this.cutting || cost < this.costStop) return;
+    const hardStop = this.costStop + this.deps.config.MAX_SESSION_USD * COST_GRACE;
+    if (cost >= hardStop) {
+      this.cutting = true;
+      this.deps.audit.write('session', { event: 'cost_cut', cost, limit: hardStop });
+      await this.outbox.now(`💰 La sesión llegó a $${cost.toFixed(2)} estimados sin terminar. La corto y guardo el avance.`);
+      const wasBusy = session.busy;
+      await session.interrupt();
+      // Con un turno en curso, su cierre dispara el guardado; si solo había subagentes, se lanza aquí.
+      if (!wasBusy) {
+        this.cutting = false;
+        await this.saveProgress('pause');
+      }
+      return;
+    }
+    if (this.costNoticed) return;
+    this.costNoticed = true;
+    this.deps.audit.write('session', { event: 'cost_limit', cost, limit: this.costStop });
+    await this.outbox.now(`💰 La sesión pasó de $${this.costStop.toFixed(0)} estimados. Dejo que Claude termine esta tarea y después te pregunto. Si llega a $${hardStop.toFixed(0)}, la corto y guardo el avance.`);
+  }
+
+  /** Tras cada turno: primero la verificación (que puede pedir correcciones) y luego el costo. */
+  private async settleTurn(review: boolean): Promise<void> {
+    if (review) await this.reviewTurn();
+    if (!this.session || this.paused || this.saving || this.cutting || this.lastCost < this.costStop || !this.idle()) return;
+    this.paused = true;
+    this.persist();
+    this.deps.audit.write('session', { event: 'cost_pause', cost: this.lastCost, limit: this.costStop });
+    await this.outbox.now(
+      `💰 Claude terminó su turno y la sesión va en $${this.lastCost.toFixed(2)} estimados (tope: $${this.costStop.toFixed(0)}). La pausé; con la suscripción no se te cobra.\n¿Sigo?`,
+      this.resumeKeyboard(true),
+    );
+  }
+
+  /** Le pide a Claude dejar un handoff en su memoria del proyecto, sin seguir con la tarea. */
+  private async saveProgress(then: 'pause' | 'close'): Promise<void> {
+    const session = this.session;
+    if (!session) return;
+    this.paused = false;
+    this.resumeToken = null;
+    this.saving = { then, since: Date.now(), ceiling: this.lastCost + this.deps.config.MAX_SESSION_USD * SAVE_BUDGET };
+    const unread = this.held.length > 0 ? `\nMensajes del dueño que aún no leíste (inclúyelos):\n${this.held.join('\n')}` : '';
+    if (then === 'close') this.held = [];
+    await this.outbox.now('💾 Claude está guardando el avance…');
+    session.send(
+      `Guarda el avance para retomarlo en otra sesión y detente: no sigas con la tarea, no cambies código ni hagas commits.
+Escribe con la herramienta Write un archivo handoff en ${claudeMemoryDir(session.projectRoot)} con: objetivo, qué quedó hecho, qué quedó a medias (rama y archivos), siguiente paso exacto y cómo verificarlo. Agrega o actualiza su línea en MEMORY.md de esa carpeta. No incluyas secretos.${unread}`,
+    );
+  }
+
+  /** Comprueba que el handoff exista de verdad antes de darlo por guardado. */
+  private async finishSaving(saving: NonNullable<OmniBot['saving']>): Promise<void> {
+    this.saving = null;
+    const session = this.session;
+    if (!session || this.paused) return; // lo pausó el dueño o el límite de uso
+    const saved = modifiedSince(claudeMemoryDir(session.projectRoot), saving.since);
+    this.deps.audit.write('session', { event: 'handoff', saved });
+    if (saved && saving.then === 'close') {
+      await this.outbox.now('💾 Avance guardado en la memoria del proyecto. La próxima sesión lo leerá; con /resume retomas esta misma.');
+      await session.close('avance guardado');
+      return;
+    }
+    this.paused = true;
+    this.persist();
+    await this.outbox.now(
+      saved
+        ? `💾 Avance guardado. Dejé la sesión en pausa ($${this.lastCost.toFixed(2)} estimados). ¿Sigo?`
+        : '⚠️ No pude confirmar que Claude guardara el avance. La conversación no se pierde: sigue en pausa y también se retoma con /resume. ¿Qué hago?',
+      this.resumeKeyboard(!saved),
+    );
+  }
+
+  // -------------------------------------------------------------------------
   // Permisos y preguntas
   // -------------------------------------------------------------------------
 
@@ -739,6 +1031,15 @@ export class OmniBot {
   }
 
   private async askPermission(req: PermissionRequest, signal: AbortSignal): Promise<PermissionAnswer> {
+    // El handoff lo pidió el bot: escribirlo en la memoria del proyecto no necesita otro permiso.
+    const target = req.input['file_path'];
+    if (this.saving && this.session && !req.sensitive && ['Write', 'Edit'].includes(req.toolName) && typeof target === 'string') {
+      const root = this.session.projectRoot;
+      if (isInside(resolvePath(target, root), claudeMemoryDir(root))) {
+        this.deps.audit.write('approval_result', { toolName: req.toolName, target, answer: { kind: 'approve', by: 'handoff' } });
+        return { kind: 'approve' };
+      }
+    }
     const id = this.pending.newId();
     const header = `🔐 Permiso · nivel ${req.level}${req.sensitive ? ' · ⚠️ SENSIBLE' : ''}${req.fromSubagent ? ' · (subagente)' : ''}`;
     const body = [header, `Herramienta: ${req.toolName}`, `Motivo: ${req.reason}`, '', describeInput(req.toolName, req.input), '', `Expira en ${this.deps.config.APPROVAL_TIMEOUT_MIN} min (sin respuesta = rechazo).`].join('\n');
@@ -795,6 +1096,7 @@ export class OmniBot {
       if (counter !== null) {
         this.deps.store.setTotp(totp.secret, counter);
         this.codeFailures = 0;
+        this.lastCodeAt = Date.now();
         this.deps.audit.write('security', { event: 'totp_ok', purpose });
         return true;
       }
@@ -1294,6 +1596,12 @@ export class OmniBot {
   private async cmdResumeWork(): Promise<void> {
     if (!this.session) { await this.outbox.now('No hay sesión activa.'); return; }
     this.paused = false;
+    this.limitUntil = null;
+    this.resumeToken = null;
+    this.saving = null;
+    this.cutting = false;
+    this.costNoticed = false;
+    if (this.lastCost >= this.costStop) this.costStop = this.lastCost + this.deps.config.MAX_SESSION_USD;
     const text = this.held.length ? this.held.join('\n\n') : 'Continúa donde te quedaste.';
     this.held = [];
     this.session.send(text);
@@ -1322,7 +1630,7 @@ export class OmniBot {
   private async cmdVscode(): Promise<void> {
     const dir = this.project;
     if (!dir) { await this.outbox.now('Primero /conectar.'); return; }
-    if (!/^[A-Za-z]:\\[\w\\ .-]+$/.test(dir)) { await this.outbox.now('Ruta con caracteres no admitidos para abrir VS Code.'); return; }
+    if (!/^[A-Za-z]:\\[\p{L}\w\\ .-]+$/u.test(dir)) { await this.outbox.now('Ruta con caracteres no admitidos para abrir VS Code.'); return; }
     execFile('cmd.exe', ['/c', 'code', dir], { windowsHide: true }, (err) => {
       void this.outbox.now(err ? `No pude abrir VS Code: ${err.message}` : `🖥️ VS Code abierto en ${dir}`);
     });
@@ -1372,6 +1680,19 @@ type RateInfoWithWindows = SDKRateLimitInfo & { unifiedWindows?: Record<string, 
 function windowUtil(info: SDKRateLimitInfo): number | undefined {
   const w = (info as RateInfoWithWindows).unifiedWindows;
   return info.utilization ?? (info.rateLimitType ? w?.[info.rateLimitType]?.utilization : undefined);
+}
+
+/** ¿Se escribió algún .md en la carpeta desde ese momento? */
+function modifiedSince(dir: string, since: number): boolean {
+  if (!existsSync(dir)) return false;
+  return readdirSync(dir).some((n) => n.endsWith('.md') && statSync(join(dir, n)).mtimeMs >= since - 1000);
+}
+
+/** Nombre legible del límite del plan. */
+function limitName(type: string | undefined): string {
+  if (type === 'five_hour') return 'ventana de 5 horas';
+  if (type?.startsWith('seven_day')) return 'semanal';
+  return type ?? 'del plan';
 }
 
 function errorText(err: unknown): string {

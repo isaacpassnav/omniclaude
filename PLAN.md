@@ -25,11 +25,12 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
 - [x] `src/policy/engine.ts` + `shell.ts` + `paths.ts`: motor puro, analiza Bash/PowerShell
       (cd, `git -C`, shells anidados, `$(...)`, bloques `{ }`, redirecciones).
 - [x] Tests del motor: prohibidos en los 3 niveles, sensibles, matriz de niveles (91 casos).
-- [~] Defensa fuera del modelo: `OMNICLAUDE=1` en el entorno de Claude (activa el pre-push de
-      medex). Falta: instalar un pre-push propio en repos que no lo tengan.
+- [x] Defensa fuera del modelo: `OMNICLAUDE=1` en el entorno de Claude (activa el pre-push de
+      medex) y pre-push propio en los repos que no tengan hooks.
 - [x] `/panico` + candado `.omniclaude/LOCKED` + `pnpm unlock` solo local.
-- [~] Topes: `MAX_TURNS` y `MAX_SESSION_MIN` (cierra la sesión). Falta: tope de costo estimado.
-- [~] Detector de abuso por mensajes/minuto → candado. Falta: horario inusual.
+- [x] Topes: `MAX_TURNS`, `MAX_SESSION_MIN` (cierra la sesión) y `MAX_SESSION_USD` (deja terminar, pregunta y guarda el avance).
+- [x] Proyectos sin registrar y repos de `extraRoots` (Escritorio): se abren con TOTP.
+- [x] Detector de abuso por mensajes/minuto → candado. Horario inusual (`NIGHT_LOCK`, 1-6) → pide TOTP.
 - [x] Aviso a Telegram de intentos desde otros chats (máx. 1 por minuto) y auditoría.
 - [x] `docs/seguridad.md`.
 
@@ -38,7 +39,7 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
       sesión activa a la vez, entorno sin `TELEGRAM_TOKEN`.
 - [x] Hook PreToolUse → motor; `canUseTool` → Telegram (reevalúa el motor como segunda capa).
 - [x] Subagentes vivos (validado en el prototipo); avisos de subagente lanzado y terminado.
-- [~] Límites de uso: `rate_limit_event` → aviso y pausa. Falta: `api_retry` con `usage_limit`.
+- [x] Límites de uso: `rate_limit_event` y `api_retry` → corta el turno, pausa y avisa al liberarse.
 
 **Telegram**
 - [x] `src/telegram/app.ts` + `outbox.ts`: grammY long polling, allowlist, reintentos 429 y

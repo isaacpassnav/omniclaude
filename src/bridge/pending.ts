@@ -74,6 +74,11 @@ export class PendingRegistry {
     return this.entries.has(id);
   }
 
+  /** Cancela una espera. */
+  cancel(id: string): void {
+    this.entries.get(id)?.settle({ ok: false, reason: 'cancelled' });
+  }
+
   /** Cancela todas las esperas (al cerrar sesión o en pánico). */
   cancelAll(): void {
     for (const e of [...this.entries.values()]) e.settle({ ok: false, reason: 'cancelled' });

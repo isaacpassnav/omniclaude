@@ -60,6 +60,8 @@ export interface SessionHooks {
   onProgress(text: string): Promise<void>;
   onTurnEnd(info: TurnInfo): Promise<void>;
   onRateLimit(info: SDKRateLimitInfo): Promise<void>;
+  /** Claude Code quedó esperando a que se libere el límite de uso (segundos unix). */
+  onUsageLimit(type: string | undefined, resetsAt: number): Promise<void>;
   onClosed(reason: string): Promise<void>;
   onPolicy(toolName: string, input: Record<string, unknown>, decision: Decision): void;
   /**
@@ -184,7 +186,7 @@ const QuestionsSchemaCheck = (input: Record<string, unknown>): Question[] | null
 export type SessionLike = Pick<
   ClaudeSession,
   | 'sessionId' | 'busy' | 'costUsd' | 'model' | 'projectRoot' | 'currentLevel' | 'runningAgents' | 'isClosed'
-  | 'startedAt' | 'lastActivity' | 'setLevel' | 'start' | 'send' | 'interrupt' | 'setModel' | 'close'
+  | 'refreshCost' | 'startedAt' | 'lastActivity' | 'setLevel' | 'start' | 'send' | 'interrupt' | 'setModel' | 'close'
 >;
 
 /**
@@ -292,6 +294,18 @@ export class ClaudeSession {
   /** Interrumpe el turno en curso (la sesión sigue abierta). */
   async interrupt(): Promise<void> {
     await this.q?.interrupt();
+  }
+
+  /**
+   * Consulta el costo acumulado sin esperar al fin del turno. Usa una API experimental del SDK
+   * (versión fijada en package.json): si falla, lanza y queda el costo del último turno.
+   */
+  async refreshCost(): Promise<number> {
+    if (this.q && !this.isClosed) {
+      const usage = await this.q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+      this._costUsd = usage.session.total_cost_usd;
+    }
+    return this._costUsd;
   }
 
   /** Cambia el modelo en caliente. */
@@ -460,7 +474,9 @@ export class ClaudeSession {
         break;
       case 'system':
         if (msg.subtype === 'local_command_output') await this.hooks.onCommandOutput(msg.content);
-        else if (msg.subtype === 'task_started') {
+        else if (msg.subtype === 'api_retry') {
+          if (msg.usage_limit) await this.hooks.onUsageLimit(msg.usage_limit.rate_limit_type, msg.usage_limit.resets_at);
+        } else if (msg.subtype === 'task_started') {
           // Solo los subagentes (no los comandos en segundo plano) se anuncian al terminar.
           if (msg.subagent_type !== undefined) this.agentTasks.set(msg.task_id, msg.description);
         } else if (msg.subtype === 'task_notification') {

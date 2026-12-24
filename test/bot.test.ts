@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuditLog } from '../src/audit/audit.js';
-import type { PermissionAnswer, SessionHooks, SessionLike, SessionOptions } from '../src/claude/session.js';
+import { claudeMemoryDir, type PermissionAnswer, type SessionHooks, type SessionLike, type SessionOptions } from '../src/claude/session.js';
 import { loadConfig } from '../src/config/env.js';
 import { ProjectRegistry } from '../src/projects/registry.js';
 import { Redactor } from '../src/security/redact.js';
@@ -137,6 +137,9 @@ class FakeSession implements SessionLike {
   get projectRoot(): string {
     return this.opts.projectRoot;
   }
+  refreshCost(): Promise<number> {
+    return Promise.resolve(this.costUsd);
+  }
   setLevel(level: SessionOptions['level']): void {
     this.currentLevel = level;
   }
@@ -148,7 +151,9 @@ class FakeSession implements SessionLike {
     this.busy = true;
     this.sessionId ??= 'sesion-1';
   }
+  interrupts = 0;
   interrupt(): Promise<void> {
+    this.interrupts++;
     this.busy = false;
     return Promise.resolve();
   }
@@ -190,10 +195,11 @@ const last = (): FakeSession => {
   if (!s) throw new Error('No hay sesión');
   return s;
 };
-function boot(projects: object[] = []): { exit: number | null; bot: OmniBot; done: Promise<void> } {
-  const config = loadConfig({ TELEGRAM_TOKEN: `123456:${'a'.repeat(35)}`, WORKDEV_ROOT: root });
+const registered = (): object[] => ['uno', 'dos'].map((name) => ({ name, path: join(root, name) }));
+function boot(projects: object[] = registered(), night = 'off'): { exit: number | null; bot: OmniBot; done: Promise<void> } {
+  const config = loadConfig({ TELEGRAM_TOKEN: `123456:${'a'.repeat(35)}`, WORKDEV_ROOT: root, NIGHT_LOCK: night });
   const file = join(store.dir, 'projects.json');
-  writeFileSync(file, JSON.stringify({ projects }));
+  writeFileSync(file, JSON.stringify({ projects, extraRoots: [join(root, '.escritorio')] }));
   const redactor = new Redactor();
   const run: { exit: number | null; bot: OmniBot; done: Promise<void> } = {
     exit: null,
@@ -218,7 +224,7 @@ function boot(projects: object[] = []): { exit: number | null; bot: OmniBot; don
   return run;
 }
 const saved = (over: Partial<SavedSession>): SavedSession => ({
-  project: join(root, 'uno'), dir: join(root, 'uno'), sessionId: 'abc-123', level: 'intermedio', model: null, paused: false, busy: false, pending: [], ...over,
+  project: join(root, 'uno'), dir: join(root, 'uno'), sessionId: 'abc-123', level: 'intermedio', model: null, paused: false, busy: false, pending: [], limitUntil: null, ...over,
 });
 
 beforeEach(async () => {
@@ -241,6 +247,7 @@ afterEach(async () => {
   }
   tg.close();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
@@ -364,6 +371,183 @@ describe('reinicios', () => {
     await run.done;
     await until(() => { expect(store.getSession()).toBeNull(); });
     expect(store.getLock()).not.toBeNull();
+  });
+});
+
+describe('topes', () => {
+  const start = async (): Promise<FakeSession> => {
+    boot();
+    await tg.waitFor(/encendido/);
+    tg.say('/nueva uno tarea');
+    await until(() => { expect(sessions[0]?.busy).toBe(true); });
+    return last();
+  };
+  const endTurn = (s: FakeSession, costUsd: number, isError = false): Promise<void> => {
+    s.busy = false;
+    return s.hooks.onTurnEnd({ subtype: isError ? 'error_during_execution' : 'success', durationMs: 1000, costUsd, isError });
+  };
+
+  const poll = (cost: number): Promise<void> => {
+    last().costUsd = cost;
+    return (running[0]?.bot as unknown as { pollCost(): Promise<void> }).pollCost();
+  };
+
+  it('al pasar el tope deja terminar la tarea y después pregunta; al seguir sube el tope', async () => {
+    const s = await start();
+    await poll(19);
+    await poll(20.5);
+    await poll(25);
+    await tg.waitFor(/Dejo que Claude termine/);
+    expect(s.interrupts).toBe(0);
+    await endTurn(s, 26);
+    await tg.waitFor(/terminó su turno.*\$26\.00/);
+    expect(s.interrupts).toBe(0);
+    expect(tg.sent.filter((m) => /Dejo que Claude termine/.test(m.text))).toHaveLength(1);
+    tg.say('esto espera');
+    await tg.waitFor(/En pausa/);
+    tg.click('Seguir');
+    await until(() => { expect(s.messages).toEqual(['tarea', 'esto espera']); });
+    await endTurn(s, 45);
+    await tg.waitFor(/Listo/, 2);
+    await endTurn(s, 46);
+    await tg.waitFor(/terminó su turno.*\$46\.00/);
+  });
+
+  it('si se descontrola corta, guarda el avance sin pedir permiso y queda en pausa', async () => {
+    vi.stubEnv('USERPROFILE', root);
+    const s = await start();
+    await poll(30);
+    expect(s.interrupts).toBe(1);
+    await endTurn(s, 30, true);
+    await until(() => { expect(s.messages[1]).toMatch(/Guarda el avance/); });
+    const memory = claudeMemoryDir(s.projectRoot);
+    expect(memory.startsWith(root)).toBe(true);
+    const ask = (file: string): Promise<PermissionAnswer> =>
+      s.hooks.askPermission({ toolName: 'Write', input: { file_path: file, content: 'x' }, level: 'basico', reason: 'r', sensitive: false, fromSubagent: false }, AbortSignal.timeout(500));
+    await expect(ask(join(memory, 'handoff.md'))).resolves.toEqual({ kind: 'approve' });
+    await expect(ask(join(memory, '..', '..', 'settings.json'))).resolves.toEqual({ kind: 'cancelled' });
+    mkdirSync(memory, { recursive: true });
+    writeFileSync(join(memory, 'handoff.md'), 'x');
+    await endTurn(s, 31);
+    await tg.waitFor(/Avance guardado\. Dejé la sesión en pausa/);
+    expect(s.isClosed).toBe(false);
+  });
+
+  it('Guardar y cerrar no cierra si el handoff no se escribió', async () => {
+    vi.stubEnv('USERPROFILE', root);
+    const s = await start();
+    await endTurn(s, 21);
+    await tg.waitFor(/terminó su turno/);
+    tg.click('Guardar avance');
+    await until(() => { expect(s.messages).toHaveLength(2); });
+    await endTurn(s, 22);
+    await tg.waitFor(/No pude confirmar/);
+    expect(s.isClosed).toBe(false);
+    tg.click('Guardar avance');
+    await until(() => { expect(s.messages).toHaveLength(3); });
+    const memory = claudeMemoryDir(s.projectRoot);
+    mkdirSync(memory, { recursive: true });
+    writeFileSync(join(memory, 'handoff.md'), 'x');
+    await endTurn(s, 23);
+    await tg.waitFor(/Avance guardado en la memoria/);
+    await until(() => { expect(s.isClosed).toBe(true); });
+  });
+
+  it('el límite de uso corta el turno, avisa una vez y vuelve a funcionar otro día', async () => {
+    const s = await start();
+    const reset = Math.floor(Date.now() / 1000) + 3600;
+    await s.hooks.onUsageLimit('five_hour', reset);
+    await s.hooks.onRateLimit({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: reset });
+    await endTurn(s, 1, true);
+    await tg.waitFor(/ventana de 5 horas.*Pausé/);
+    expect(s.interrupts).toBe(1);
+    expect(store.getSession()).toMatchObject({ paused: true, limitUntil: reset * 1000 });
+    tg.say('/seguir');
+    await tg.waitFor(/Reanudado/);
+    expect(tg.sent.filter((m) => /Llegaste al límite/.test(m.text))).toHaveLength(1);
+    expect(tg.sent.some((m) => /terminó con error/.test(m.text))).toBe(false);
+    await s.hooks.onRateLimit({ status: 'rejected', rateLimitType: 'five_hour', resetsAt: reset + 18_000 });
+    await tg.waitFor(/Llegaste al límite/, 2);
+    expect(s.interrupts).toBe(2);
+  });
+
+  it('avisa cuando el límite se libera, incluso tras un reinicio', async () => {
+    store.setSession(saved({ paused: true, limitUntil: Date.now() - 120_000 }));
+    boot();
+    await tg.waitFor(/Ya se liberó/);
+    expect(last().messages).toEqual([]);
+    tg.click('Seguir');
+    await until(() => { expect(last().messages).toHaveLength(1); });
+  });
+});
+
+describe('proyectos sin registrar', () => {
+  it('piden el código; en las raíces extra solo se ofrecen repos git', async () => {
+    store.setTotp(TOTP_SECRET, 0);
+    mkdirSync(join(root, '.escritorio', 'personal'), { recursive: true });
+    makeRepo(join('.escritorio', 'curso'));
+    boot([{ name: 'uno', path: join(root, 'uno') }]);
+    await tg.waitFor(/encendido/);
+    tg.say('/conectar');
+    await tg.waitFor(/Qué proyecto abro/);
+    expect(tg.sent.at(-1)?.buttons.map((b) => b.text)).toEqual(['⭐ uno', '🔑 dos', '🔑 curso']);
+    tg.click('curso');
+    await tg.waitFor(/Código de tu app.*abrir curso/);
+    tg.say('no');
+    await tg.waitFor(/No abrí nada/);
+    expect(sessions).toHaveLength(0);
+    tg.say('/nueva curso explica el código');
+    await tg.waitFor(/Código de tu app/, 2);
+    tg.say(totpCode(TOTP_SECRET, Math.floor(Date.now() / 30_000)));
+    await tg.waitFor(/Conectado a .*curso/);
+    await until(() => { expect(last().messages).toEqual(['explica el código']); });
+  });
+
+  it('sin TOTP configurado no se abren', async () => {
+    boot([]);
+    await tg.waitFor(/encendido/);
+    tg.say('/conectar uno');
+    await tg.waitFor(/omni totp/);
+    expect(sessions).toHaveLength(0);
+  });
+});
+
+describe('bloqueo de madrugada', () => {
+  const nightNow = (): string => {
+    const h = new Date().getHours();
+    return `${h}-${(h + 2) % 24}`;
+  };
+
+  it('retiene la orden hasta el código, y /pausa y /stop pasan sin él', async () => {
+    store.setTotp(TOTP_SECRET, 0);
+    boot(undefined, nightNow());
+    await tg.waitFor(/encendido/);
+    tg.say('/stop');
+    await tg.waitFor(/No hay sesión activa/);
+    tg.say('/conectar uno');
+    await tg.waitFor(/Código de tu app.*madrugada/);
+    tg.say('/conectar dos');
+    tg.say('000');
+    await tg.waitFor(/Código incorrecto/);
+    expect(sessions).toHaveLength(0);
+    tg.say(totpCode(TOTP_SECRET, Math.floor(Date.now() / 30_000)));
+    await tg.waitFor(/Desbloqueado/);
+    await tg.waitFor(/Conectado a .*uno/);
+    tg.say('hola');
+    await until(() => { expect(last().messages).toEqual(['hola']); });
+    expect(sessions).toHaveLength(1);
+  });
+
+  it('un botón de aprobar tampoco vale sin código', async () => {
+    store.setTotp(TOTP_SECRET, 0);
+    store.setSession(saved({ busy: true }));
+    boot(undefined, nightNow());
+    await tg.waitFor(/reabrí tu sesión/);
+    tg.click('Continuar');
+    await tg.waitFor(/Código de tu app/);
+    tg.say('no');
+    await tg.waitFor(/Sigue bloqueado/);
+    expect(last().messages).toEqual([]);
   });
 });
 

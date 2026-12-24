@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,6 +7,7 @@ import { evaluate } from '../src/policy/engine.js';
 import { isProtectedBranch } from '../src/policy/branches.js';
 import type { PolicyContext } from '../src/policy/types.js';
 import { executeMerge, planMerge } from '../src/projects/merge.js';
+import { ensurePushGuard } from '../src/projects/pushGuard.js';
 import { ProjectRegistry } from '../src/projects/registry.js';
 import { createWorktree, slug, workBranchName } from '../src/projects/worktree.js';
 
@@ -73,6 +74,10 @@ describe('registro de proyectos', () => {
   it('rechaza repetidos y rutas fuera de la raíz', () => {
     expect(() => load({ projects: [{ name: 'a', path: repo }, { name: 'b', path: repo }] })).toThrow(/repetido/);
     expect(() => load({ projects: [{ name: 'a', path: 'C:\\Windows' }] })).toThrow(/fuera/);
+    expect(() => load({ extraRoots: ['C:/'], projects: [] })).toThrow(/disco entero/);
+    const reg = load({ extraRoots: ['C:/Users/x/Desktop'], projects: [] });
+    expect(reg.isAllowed('C:\\Users\\x\\Desktop\\curso')).toBe(true);
+    expect(reg.isAllowed('C:\\Users\\x\\Documents')).toBe(false);
   });
 });
 
@@ -129,6 +134,52 @@ describe('worktree', () => {
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('cambio mío\n');
     expect(two.branch).toBe(`${one.branch}-2`);
     expect(existsSync(two.dir)).toBe(true);
+  });
+});
+
+describe('protección de push', () => {
+  const push = (dir: string, target: string, omniclaude: boolean): boolean => {
+    try {
+      execFileSync('git', ['-C', dir, 'push', '-q', 'origin', `HEAD:refs/heads/${target}`], { stdio: 'pipe', env: { ...env, OMNICLAUDE: omniclaude ? '1' : '0' } });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const branches = ['main', 'release/*'];
+
+  it('frena solo a Claude y solo en ramas protegidas, también en un worktree', async () => {
+    expect(await ensurePushGuard(repo, branches, env)).toBe('installed');
+    expect(await ensurePushGuard(repo, branches, env)).toBe('present');
+    put('b.txt', 'dos');
+    commit('feat: b');
+    expect(push(repo, 'main', true)).toBe(false);
+    expect(push(repo, 'release/a/b', true)).toBe(false);
+    expect(push(repo, 'omni/x', true)).toBe(true);
+    const wt = join(root, 'wt');
+    git(repo, 'worktree', 'add', '-q', '-b', 'omni/y', wt);
+    expect(await ensurePushGuard(wt, branches, env)).toBe('present');
+    expect(push(wt, 'main', true)).toBe(false);
+    expect(push(repo, 'main', false)).toBe(true);
+  });
+
+  it('actualiza su propio hook si cambian las ramas', async () => {
+    await ensurePushGuard(repo, ['main'], env);
+    expect(await ensurePushGuard(repo, branches, env)).toBe('installed');
+    expect(push(repo, 'release/1', true)).toBe(false);
+  });
+
+  it('no toca hooks ajenos ni carpetas de core.hooksPath', async () => {
+    const hook = join(repo, '.git', 'hooks', 'pre-push');
+    mkdirSync(join(repo, '.git', 'hooks'), { recursive: true });
+    writeFileSync(hook, '#!/bin/sh\nexit 0\n');
+    chmodSync(hook, 0o755);
+    expect(await ensurePushGuard(repo, branches, env)).toBe('foreign');
+    expect(readFileSync(hook, 'utf8')).toBe('#!/bin/sh\nexit 0\n');
+    mkdirSync(join(repo, '.githooks'));
+    git(repo, 'config', 'core.hooksPath', '.githooks');
+    expect(await ensurePushGuard(repo, branches, env)).toBe('foreign');
+    expect(existsSync(join(repo, '.githooks', 'pre-push'))).toBe(false);
   });
 });
 

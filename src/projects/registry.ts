@@ -40,7 +40,11 @@ const ProjectSchema = z.strictObject({
   allowMerge: z.boolean().default(false),
 });
 
-const FileSchema = z.strictObject({ projects: z.array(ProjectSchema) });
+const FileSchema = z.strictObject({
+  /** Otras carpetas cuyos repos git se pueden abrir (con código). */
+  extraRoots: z.array(z.string().min(3)).default([]),
+  projects: z.array(ProjectSchema),
+});
 
 /** Proyecto con sus reglas ya resueltas. */
 export interface Project {
@@ -72,7 +76,13 @@ export class ProjectRegistry {
   constructor(
     readonly projects: readonly Project[],
     private readonly defaults: ProjectDefaults,
+    readonly extraRoots: readonly string[] = [],
   ) {}
+
+  /** ¿La carpeta está en un lugar que el dueño autorizó? */
+  isAllowed(dir: string): boolean {
+    return [this.defaults.root, ...this.extraRoots].some((r) => isInside(dir, r));
+  }
 
   /** Lee y valida el archivo. Si no existe, el registro queda vacío; si es inválido, lanza {@link ConfigError}. */
   static load(file: string, defaults: ProjectDefaults): ProjectRegistry {
@@ -88,9 +98,14 @@ export class ProjectRegistry {
       const issues = parsed.error.issues.map((i) => `- ${i.path.join('.')}: ${i.message}`).join('\n');
       throw new ConfigError(`Registro de proyectos inválido (${file}):\n${issues}`);
     }
+    const extraRoots = parsed.data.extraRoots.map((r) => win32.resolve(r));
+    for (const r of extraRoots) {
+      if (win32.parse(r).root === r) throw new ConfigError(`extraRoots no puede ser un disco entero (${r}).`);
+    }
+    const allowed = [defaults.root, ...extraRoots];
     const seen = new Set<string>();
     const projects = parsed.data.projects.map((p): Project => {
-      if (!isInside(p.path, defaults.root)) throw new ConfigError(`El proyecto "${p.name}" está fuera de ${defaults.root}.`);
+      if (!allowed.some((r) => isInside(p.path, r))) throw new ConfigError(`El proyecto "${p.name}" está fuera de ${allowed.join(' y ')}.`);
       for (const key of [`n:${p.name.toLowerCase()}`, `p:${norm(p.path)}`]) {
         if (seen.has(key)) throw new ConfigError(`Proyecto repetido en el registro: ${p.name}.`);
         seen.add(key);
@@ -108,7 +123,7 @@ export class ProjectRegistry {
         registered: true,
       };
     });
-    return new ProjectRegistry(projects, defaults);
+    return new ProjectRegistry(projects, defaults, extraRoots);
   }
 
   /** Busca por nombre registrado, sin distinguir mayúsculas. */

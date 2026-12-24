@@ -13,9 +13,12 @@
 | Código TOTP | Lo piden "absoluto" y las aprobaciones sensibles. Con solo tu Telegram no alcanza. Cinco fallos → candado. | `src/security/totp.ts`, `pnpm totp` |
 | Registro de proyectos | Ramas protegidas y reglas propias que solo endurecen. Claude no puede leerlo ni editarlo. | `src/projects/registry.ts` |
 | `/merge` | Única vía a la rama base: la ejecuta el bot, con verificación y código TOTP. Apagada por defecto. | `src/projects/merge.ts`, ADR 0003 |
+| Proyectos sin registrar | Abrirlos pide el código TOTP. Fuera de `WORKDEV_ROOT` solo se ofrecen repos git de `extraRoots`. | `src/projects/registry.ts` |
+| Bloqueo de madrugada | De 1:00 a 6:00 pide el código TOTP antes de obedecer; solo los frenos pasan sin él. Requiere TOTP configurado. | `src/security/night.ts` |
 | Checkpoints | Los archivos del proyecto se pueden devolver con `/rollback`. | `src/checkpoint/` |
 | Candado de pánico | `/panico` o el detector apagan el bot; **solo** se quita en la laptop. | `.omniclaude/LOCKED`, `pnpm unlock` |
-| Topes | `MAX_TURNS` por turno y `MAX_SESSION_MIN` por sesión. | `.env` |
+| Hook pre-push | Segunda barrera: con `OMNICLAUDE=1` git rechaza el push a ramas protegidas. Se instala si el repo no tiene hooks propios. | `src/projects/pushGuard.ts` |
+| Topes | `MAX_TURNS` por turno; `MAX_SESSION_MIN` y `MAX_SESSION_USD` por sesión. | `.env` |
 | Sin cobros extra | El pago por uso extra está desactivado en la cuenta; el SDK usa la suscripción. | — |
 
 ## Qué hacer si…

@@ -20,6 +20,8 @@ const SessionSchema = z.object({
   busy: z.boolean(),
   /** Descripción de lo que esperaba respuesta. */
   pending: z.array(z.string()),
+  /** Cuándo se libera el límite de uso que pausó la sesión (ms), o null. */
+  limitUntil: z.number().nullable().default(null),
 });
 
 /** Sesión abierta, para reabrirla si el bot se reinicia. No guarda mensajes. */

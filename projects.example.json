@@ -1,4 +1,5 @@
 {
+  "extraRoots": ["C:/Users/mi-usuario/Desktop"],
   "projects": [
     {
       "name": "mi-proyecto",
