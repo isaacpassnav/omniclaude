@@ -1,5 +1,11 @@
 # omniclaude — brief inicial
 
+> **Este brief es un ejemplo real, no una configuración.** Describe el caso de su autor: sus
+> proyectos, rutas, ramas y reglas. Si vas a usar el bot, cambia esa información según tu negocio
+> y tus reglas (sobre todo §1, §2, §3.4, §3.5 y §8) **antes de implementar o llevar algo a
+> producción**. Editar este archivo no cambia lo que el bot permite: eso se aplica en código
+> (`src/policy/`), en `.env` y en `.omniclaude/projects.json` (modelo: `projects.example.json`).
+
 > Documento de arranque escrito el 2026-12-22 desde la sesión de Edubba. Es la fuente de
 > verdad del alcance hasta que exista `PLAN.md` en este repo. Todo lo marcado **[verificar]**
 > debe comprobarse contra la documentación oficial antes de diseñar sobre ello.
