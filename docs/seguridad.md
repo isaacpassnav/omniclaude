@@ -11,6 +11,8 @@
 | Entorno limpio | Claude no hereda `TELEGRAM_TOKEN` ni `ANTHROPIC_API_KEY`. | `ClaudeSession.start` |
 | Detector de abuso | Más de `ABUSE_MAX_PER_MIN` acciones por minuto → candado. | `src/security/guard.ts` |
 | Código TOTP | Lo piden "absoluto" y las aprobaciones sensibles. Con solo tu Telegram no alcanza. Cinco fallos → candado. | `src/security/totp.ts`, `pnpm totp` |
+| Registro de proyectos | Ramas protegidas y reglas propias que solo endurecen. Claude no puede leerlo ni editarlo. | `src/projects/registry.ts` |
+| `/merge` | Única vía a la rama base: la ejecuta el bot, con verificación y código TOTP. Apagada por defecto. | `src/projects/merge.ts`, ADR 0003 |
 | Checkpoints | Los archivos del proyecto se pueden devolver con `/rollback`. | `src/checkpoint/` |
 | Candado de pánico | `/panico` o el detector apagan el bot; **solo** se quita en la laptop. | `.omniclaude/LOCKED`, `pnpm unlock` |
 | Topes | `MAX_TURNS` por turno y `MAX_SESSION_MIN` por sesión. | `.env` |
@@ -21,7 +23,7 @@
 ### Roban o pierdes el celular o tu cuenta de Telegram
 1. Desde cualquier dispositivo con tu Telegram: manda **/panico** al bot (si aún puedes).
 2. Telegram → Ajustes → Dispositivos → **Cerrar todas las otras sesiones**.
-3. En la laptop: cierra el proceso del bot (Ctrl+C) si sigue vivo.
+3. En la laptop: `omni stop` (matar el proceso no basta: revive solo).
 4. Revisa `.omniclaude/logs/audit-*.jsonl` para ver qué se aprobó.
 5. Recomendado siempre: **verificación en dos pasos** de Telegram activada.
 
@@ -35,7 +37,7 @@
 3. El disco está cifrado: sin tu sesión de Windows no se lee `.env`.
 
 ### El bot quedó bloqueado
-Es intencional (pánico o abuso). En la laptop: revisa el log y luego `pnpm unlock` y `pnpm start`.
+Es intencional (pánico o abuso). En la laptop: revisa el log y luego `omni unlock` y `omni start`.
 
 ## Límites conocidos
 - El análisis de comandos es estático: ante construcciones que no entiende, **pregunta** (nunca permite).

@@ -6,6 +6,7 @@ import { ConfigError, loadConfig } from './config/env.js';
 import { StateStore, StateError } from './state/store.js';
 import { AuditLog } from './audit/audit.js';
 import { Redactor } from './security/redact.js';
+import { ProjectRegistry } from './projects/registry.js';
 import { KeepAwake } from './system/keepAwake.js';
 import { OmniBot } from './telegram/app.js';
 
@@ -18,6 +19,12 @@ async function main(): Promise<number> {
     console.error(`🔒 omniclaude está bloqueado desde ${lock.at} (${lock.reason}).\n   Si fuiste tú y ya revisaste, desbloquea con: pnpm unlock`);
     return 2;
   }
+  const registry = ProjectRegistry.load(join(store.dir, 'projects.json'), {
+    root: config.WORKDEV_ROOT,
+    baseBranch: config.BASE_BRANCH,
+    verifyScripts: config.VERIFY_SCRIPTS,
+    checks: config.ABSOLUTE_CHECKS,
+  });
   const release = store.acquireInstance();
 
   const redactor = new Redactor();
@@ -43,6 +50,7 @@ async function main(): Promise<number> {
     audit,
     redactor,
     awake,
+    registry,
     onShutdown: (code) => {
       exitCode = code;
     },

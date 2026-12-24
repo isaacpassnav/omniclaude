@@ -1,0 +1,14 @@
+{
+  "projects": [
+    {
+      "name": "mi-proyecto",
+      "path": "D:/workDev/mi-proyecto",
+      "baseBranch": "main",
+      "protectedBranches": ["dev", "release/*"],
+      "workBranch": "omni/{fecha}-{tarea}",
+      "checks": ["typecheck", "lint", "test"],
+      "rules": [{ "match": "prisma\\s+migrate", "action": "ask", "reason": "Migraciones de base de datos" }],
+      "allowMerge": false
+    }
+  ]
+}

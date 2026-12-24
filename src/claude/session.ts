@@ -18,7 +18,7 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { evaluate } from '../policy/engine.js';
-import type { Decision, Level, PolicyContext } from '../policy/types.js';
+import type { Decision, ExtraRule, Level, PolicyContext } from '../policy/types.js';
 
 /** Pedido de permiso que se muestra al dueño. */
 export interface PermissionRequest {
@@ -78,6 +78,8 @@ export interface SessionOptions {
   projectRoot: string;
   level: Level;
   baseBranch: string;
+  protectedBranches: readonly string[];
+  extraRules: readonly ExtraRule[];
   verifyScripts: readonly string[];
   maxTurns: number;
   resumeId?: string;
@@ -178,6 +180,13 @@ const QuestionsSchemaCheck = (input: Record<string, unknown>): Question[] | null
   return out;
 };
 
+/** Lo que el bot usa de una sesión (en los tests se reemplaza por una falsa). */
+export type SessionLike = Pick<
+  ClaudeSession,
+  | 'sessionId' | 'busy' | 'costUsd' | 'model' | 'projectRoot' | 'currentLevel' | 'runningAgents' | 'isClosed'
+  | 'startedAt' | 'lastActivity' | 'setLevel' | 'start' | 'send' | 'interrupt' | 'setModel' | 'close'
+>;
+
 /**
  * Una sesión de Claude Code sobre un proyecto. Se arranca con {@link ClaudeSession.start}
  * y vive hasta {@link ClaudeSession.close}.
@@ -188,6 +197,8 @@ export class ClaudeSession {
   private level: Level;
   private decisions = new Map<string, Decision>();
   private _sessionId: string | null;
+  /** Hay una conversación guardada que se puede retomar. */
+  private hasConversation: boolean;
   private _busy = false;
   private _costUsd = 0;
   private _model: string | undefined;
@@ -202,11 +213,13 @@ export class ClaudeSession {
   ) {
     this.level = opts.level;
     this._sessionId = opts.resumeId ?? null;
+    this.hasConversation = opts.resumeId !== undefined;
     this._model = opts.model;
   }
 
+  /** Id para retomar la conversación; null si todavía no se escribió nada. */
   get sessionId(): string | null {
-    return this._sessionId;
+    return this.hasConversation ? this._sessionId : null;
   }
   get busy(): boolean {
     return this._busy;
@@ -272,6 +285,7 @@ export class ClaudeSession {
     if (!this.q) this.start();
     this.lastActivity = new Date();
     this._busy = true;
+    if (!text.startsWith('/')) this.hasConversation = true;
     this.queue.push(text);
   }
 
@@ -307,6 +321,8 @@ export class ClaudeSession {
       projectRoot: this.opts.projectRoot,
       currentBranch: readBranch(this.opts.projectRoot),
       baseBranch: this.opts.baseBranch,
+      protectedBranches: this.opts.protectedBranches,
+      extraRules: this.opts.extraRules,
       verifyScripts: this.opts.verifyScripts,
       extraDirs: [claudeMemoryDir(this.opts.projectRoot)],
     };
@@ -414,6 +430,7 @@ export class ClaudeSession {
     this.lastActivity = new Date();
     switch (msg.type) {
       case 'assistant': {
+        this.hasConversation = true;
         this._busy = true; // también cuando un subagente despierta a la sesión
         const fromSub = msg.parent_tool_use_id !== null;
         for (const block of msg.message.content) {

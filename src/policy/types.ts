@@ -28,6 +28,13 @@ export type Decision =
   | { kind: 'ask'; reason: string; action: ActionClass; sensitive: boolean }
   | { kind: 'deny'; reason: string; action: ActionClass };
 
+/** Regla extra de un proyecto: solo endurece (preguntar o prohibir). */
+export interface ExtraRule {
+  match: RegExp;
+  action: 'ask' | 'deny';
+  reason: string;
+}
+
 /** Contexto en el que se evalúa una herramienta. */
 export interface PolicyContext {
   level: Level;
@@ -37,6 +44,10 @@ export interface PolicyContext {
   currentBranch: string | null;
   /** Rama base protegida (main). */
   baseBranch: string;
+  /** Otras ramas protegidas igual que la base; admiten "*". */
+  protectedBranches?: readonly string[];
+  /** Reglas propias del proyecto. */
+  extraRules?: readonly ExtraRule[];
   /** Scripts de package.json que cuentan como verificación (test, lint...). */
   verifyScripts: readonly string[];
   /** Carpetas fuera del proyecto que se tratan como propias (p. ej. la memoria de Claude del proyecto). */

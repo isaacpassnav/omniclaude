@@ -5,6 +5,7 @@
  */
 import type { ActionClass, Decision, Level, PolicyContext } from './types.js';
 import { commandName, parseCommand, type Segment, type ShellKind } from './shell.js';
+import { isProtectedBranch } from './branches.js';
 import { isInside, isNullDevice, isProtectionPath, isSensitivePath, looksLikePath, resolvePath } from './paths.js';
 
 interface Verdict {
@@ -66,8 +67,24 @@ const WRITE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
  * @param input argumentos de la herramienta tal como los manda Claude.
  */
 export function evaluate(toolName: string, input: Record<string, unknown>, ctx: PolicyContext): Decision {
-  return toDecision(classifyTool(toolName, input, ctx), ctx);
+  return toDecision(worst(classifyTool(toolName, input, ctx), classifyExtra(input, ctx)), ctx);
 }
+
+/** Reglas propias del proyecto: se suman a las generales y nunca las relajan. */
+function classifyExtra(input: Record<string, unknown>, ctx: PolicyContext): Verdict {
+  let result = v('read', 'sin reglas extra');
+  if (!ctx.extraRules?.length) return result;
+  const command = str(input['command']);
+  const paths = [str(input['file_path']), str(input['notebook_path']), str(input['path'])].filter((p) => p !== null);
+  const subjects = [...(command ? [command] : []), ...paths.map((p) => resolvePath(p, ctx.projectRoot).replace(/\\/g, '/'))];
+  for (const r of ctx.extraRules) {
+    if (!subjects.some((s) => r.match.test(s))) continue;
+    result = worst(result, v(r.action === 'deny' ? 'forbidden' : 'sensitive', `Regla del proyecto: ${r.reason}`));
+  }
+  return result;
+}
+
+const isProtected = (branch: string | null, ctx: PolicyContext): boolean => isProtectedBranch(branch, ctx.baseBranch, ctx.protectedBranches);
 
 function toDecision(verdict: Verdict, ctx: PolicyContext): Decision {
   if (verdict.cls === 'forbidden') return { kind: 'deny', reason: verdict.reason, action: verdict.cls };
@@ -121,8 +138,8 @@ function classifyWritePath(target: string, cwd: string, ctx: PolicyContext, bran
   if (!isOwn(abs, ctx)) return v('sensitive', `Escritura fuera del proyecto: ${abs}`);
   if (isProtectionPath(abs)) return v('sensitive', `Toca archivos que protegen las reglas (hooks/settings): ${abs}`);
   if (!isInside(abs, ctx.projectRoot)) return v('localWrite', `memoria de Claude del proyecto: ${abs}`);
-  if (branch !== null && branch === ctx.baseBranch) {
-    return v('baseWrite', `Edición directa en la rama base (${ctx.baseBranch}).`);
+  if (isProtected(branch, ctx)) {
+    return v('baseWrite', `Edición directa en una rama protegida (${branch ?? ''}).`);
   }
   return v('localWrite', `edición dentro del proyecto: ${abs}`);
 }
@@ -335,8 +352,8 @@ function classifyGit(args: string[], ctx: PolicyContext, state: ShellState, outs
   const isOutside = outside || !isInside(cwd, ctx.projectRoot);
   const sub = args[i] ?? '';
   const rest = args.slice(i + 1);
-  const base = ctx.baseBranch;
-  const onBase = state.branch === base;
+  const onBase = isProtected(state.branch, ctx);
+  const base = onBase ? (state.branch ?? ctx.baseBranch) : ctx.baseBranch;
   const has = (...flags: string[]): boolean => rest.some((r) => flags.includes(r));
 
   const r = ((): Verdict => {
@@ -389,7 +406,7 @@ function classifyGit(args: string[], ctx: PolicyContext, state: ShellState, outs
         if (sub === 'rebase' && has('-i', '--interactive')) return v('unknown', 'rebase interactivo');
         return v('localWrite', `git ${sub} en rama de trabajo`);
       case 'push':
-        return classifyPush(rest, base, state.branch);
+        return classifyPush(rest, ctx, state.branch);
       case 'gc': case 'prune': case 'filter-branch': case 'filter-repo': case 'update-ref': case 'replace':
       case 'submodule': case 'lfs': case 'credential': case 'init': case 'clone':
         return v('sensitive', `git ${sub} (operación delicada)`);
@@ -400,7 +417,7 @@ function classifyGit(args: string[], ctx: PolicyContext, state: ShellState, outs
   return r.cls === 'read' || r.cls === 'forbidden' ? r : withOutside(r, isOutside);
 }
 
-function classifyPush(rest: string[], base: string, branch: string | null): Verdict {
+function classifyPush(rest: string[], ctx: PolicyContext, branch: string | null): Verdict {
   const flags = rest.filter((r) => r.startsWith('-'));
   const positional = rest.filter((r) => !r.startsWith('-'));
   if (flags.some((f) => /^(-f|--force|--force-with-lease.*|--force-if-includes|--mirror|--all|--delete|-d|--prune)$/.test(f))) {
@@ -410,14 +427,14 @@ function classifyPush(rest: string[], base: string, branch: string | null): Verd
   if (refspecs.some((r) => r.startsWith('+') || r.startsWith(':'))) {
     return v('forbidden', 'git push forzado o borrado de rama remota: prohibido.');
   }
-  const targetsBase = refspecs.some((r) => {
-    const dst = r.includes(':') ? r.split(':').pop() ?? '' : r;
-    return dst === base || dst === `refs/heads/${base}` || dst === 'HEAD' && branch === base;
-  });
-  if (targetsBase) return v('forbidden', `Push a la rama base (${base}) está prohibido.`);
+  const target = refspecs
+    .map((r) => (r.includes(':') ? r.split(':').pop() ?? '' : r))
+    .map((dst) => (dst === 'HEAD' || dst === '@' ? branch : dst))
+    .find((dst) => isProtected(dst, ctx));
+  if (target) return v('forbidden', `Push a una rama protegida (${target}) está prohibido.`);
   if (refspecs.length === 0) {
     if (branch === null) return v('sensitive', 'git push sin rama explícita y no sé en qué rama estás.');
-    if (branch === base) return v('forbidden', `Push a la rama base (${base}) está prohibido.`);
+    if (isProtected(branch, ctx)) return v('forbidden', `Push a una rama protegida (${branch}) está prohibido.`);
   }
   return v('pushWork', `git push a rama de trabajo (${refspecs.join(' ') || branch || '?'})`);
 }

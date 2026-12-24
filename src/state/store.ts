@@ -1,11 +1,29 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
+import { LEVELS } from '../policy/types.js';
 
 const OwnerSchema = z.object({ chatId: z.number().int(), pairedAt: z.string().optional() });
 const TotpSchema = z.object({ secret: z.string().min(16), lastCounter: z.number().int() });
 const LockSchema = z.object({ reason: z.string(), at: z.string() });
+
+const SessionSchema = z.object({
+  /** Carpeta del proyecto (el repo principal). */
+  project: z.string(),
+  /** Carpeta de trabajo: la misma o un worktree. */
+  dir: z.string(),
+  sessionId: z.string().nullable(),
+  level: z.enum(LEVELS),
+  model: z.string().nullable(),
+  paused: z.boolean(),
+  busy: z.boolean(),
+  /** Descripción de lo que esperaba respuesta. */
+  pending: z.array(z.string()),
+});
+
+/** Sesión abierta, para reabrirla si el bot se reinicia. No guarda mensajes. */
+export type SavedSession = z.infer<typeof SessionSchema>;
 
 /** Error de estado local (otra instancia corriendo, candado activo...). */
 export class StateError extends Error {
@@ -52,6 +70,38 @@ export class StateStore {
   /** Guarda la clave TOTP (CLI local) o avanza el último código usado. */
   setTotp(secret: string, lastCounter: number): void {
     writeFileSync(this.file('totp.json'), JSON.stringify({ secret, lastCounter }));
+  }
+
+  /** Sesión que estaba abierta al apagarse el bot, o null. Un archivo ilegible cuenta como null. */
+  getSession(): SavedSession | null {
+    const f = this.file('session.json');
+    if (!existsSync(f)) return null;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(f, 'utf8'));
+    } catch {
+      return null; // archivo dañado: se empieza sin sesión
+    }
+    const parsed = SessionSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  }
+
+  /** Guarda la sesión abierta; null la olvida. */
+  setSession(session: SavedSession | null): void {
+    if (session === null) rmSync(this.file('session.json'), { force: true });
+    else this.writeAtomic('session.json', JSON.stringify(session));
+  }
+
+  /** Señal de vida que lee `omni status`. */
+  setHeartbeat(telegramAt: Date | null): void {
+    this.writeAtomic('heartbeat.json', JSON.stringify({ pid: process.pid, telegramAt: telegramAt?.toISOString() ?? null }));
+  }
+
+  /** Un corte de luz a media escritura no deja el archivo a medias. */
+  private writeAtomic(name: string, text: string): void {
+    const tmp = this.file(`${name}.tmp`);
+    writeFileSync(tmp, text);
+    renameSync(tmp, this.file(name));
   }
 
   /** Motivo del candado de pánico, o null si no hay candado. */

@@ -15,9 +15,11 @@ botones, aprobar o rechazar acciones y mandar instrucciones.
 pnpm install
 copy .env.example .env   # y pon TELEGRAM_TOKEN
 pnpm start               # muestra el código de emparejamiento la primera vez
-pnpm totp                # configura el código para el nivel absoluto
-pnpm autostart install   # arranca solo al iniciar sesión (start | stop | status | remove)
+pnpm totp                # configura el código para absoluto, lo sensible y /merge
+pnpm autostart install   # arranque automático + comando `omni` desde cualquier carpeta
 ```
+
+Uso diario, desde la laptop y el celular: [`docs/guia-de-uso.md`](docs/guia-de-uso.md).
 
 En Telegram: `/start <código>`, luego `/conectar`. `/ayuda` lista todos los comandos.
 Para seguir en la laptop: `/soltar` devuelve el `claude --resume <id>`.
@@ -25,12 +27,15 @@ Para seguir en la laptop: `/soltar` devuelve el `claude --resume <id>`.
 | Comando | Qué hace |
 |---|---|
 | `/conectar [proyecto]` | Abre una sesión en una carpeta de `WORKDEV_ROOT` |
+| `/proyectos`, `/nueva <proyecto> <tarea>` | Proyectos registrados; empezar una tarea |
+| `/merge` | Integra la rama en la base (si el proyecto lo permite) |
+| `/reiniciar` | Reinicia el bot y reabre la sesión |
 | `/nivel basico\|intermedio\|absoluto` | Cambia el nivel en caliente |
 | `/rollback` | Vuelve los archivos a un punto anterior |
 | `/estado`, `/usage`, `/log` | Estado, uso del plan, auditoría |
 | `/model`, `/effort`, `/clear`, `/compact`, `/resume` | Comandos de Claude Code |
 | `/pausa`, `/seguir`, `/stop`, `/soltar` | Control de la sesión |
-| `/panico` | Apaga y bloquea el bot (se desbloquea con `pnpm unlock` en la laptop) |
+| `/panico` | Apaga y bloquea el bot (se desbloquea con `omni unlock` en la laptop) |
 
 ## Logs
 

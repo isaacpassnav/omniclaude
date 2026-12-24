@@ -67,21 +67,22 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
 - [x] Verificación tras cada turno; al segundo fallo vuelve al inicio del turno.
 - [x] Modo `auto` del SDK evaluado: no se usa.
 - [x] Prueba de punta a punta con Claude real y Telegram simulado (TOTP, test roto, restauración, deshacer).
-- [~] Prueba manual del dueño por Telegram (2026-12-23): absoluto, TOTP y aprobación sensible OK; falta `/rollback`.
+- [x] Prueba manual del dueño por Telegram (2026-12-23): absoluto, TOTP, aprobación sensible y `/rollback` OK.
 
 ## Etapa 3 — Multiproyecto y resiliencia
-- [ ] Registro de proyectos (`projects.json` validado con zod): ruta, rama base, patrón de
-      ramas, comandos de verificación, reglas extra. Edubba y AltoquePay.
-- [ ] `/proyectos`, `/nueva <proyecto> <tarea>`, lock por proyecto (dos `/nueva` → rechazo).
-- [ ] Persistencia del estado (sesión, nivel, aprobaciones pendientes) y `resume` al reiniciar.
-      Aprobación pendiente tras un reinicio → se vuelve a preguntar o caduca.
-- [ ] Una sola instancia (lockfile con PID), heartbeat en `/estado`.
+- [x] Registro de proyectos (`.omniclaude/projects.json`, zod): ramas protegidas, patrón de ramas,
+      verificación y reglas extra que solo endurecen. medex y AltoquePay registrados.
+- [x] `/proyectos`; una sola sesión activa: `/nueva` se rechaza si Claude está trabajando.
+- [x] Persistencia de la sesión y reapertura al reiniciar (Continuar / Cerrar). Lo pendiente caduca.
+- [x] Una sola instancia (PID), latido en `/estado` y `omni status`, `/reiniciar`.
 - [x] Laptop despierta mientras corre el bot con corriente (`scripts/keep-awake.ps1`).
-- [x] Tarea programada al iniciar sesión (`pnpm autostart install|remove|start|stop|status`).
-- [ ] Logs rotados.
-- [ ] Repo con cambios sin commit al iniciar → avisar y ofrecer un worktree.
-- [ ] Pruebas: suspensión o pérdida de Wi-Fi, reinicio con aprobación pendiente, dos proyectos
-      en secuencia, mensajes desordenados o duplicados.
+- [x] Arranque al iniciar sesión, al desbloquear y cada 5 min; comando `omni` desde cualquier carpeta.
+- [x] Logs rotados (`bot.log` también entre reintentos).
+- [x] Repo con cambios sin commit → seguir aquí, worktree o cancelar.
+- [x] `/merge` con verificación y TOTP, apagado por defecto (ADR 0003).
+- [x] Tests: reinicio con permiso pendiente, dos proyectos, red caída, vencimiento tras suspensión.
+- [x] Pruebas manuales del dueño (2026-12-23/24): `/proyectos`, `/reiniciar`, `/rollback` y suspensión.
+- [ ] Prueba manual con un permiso pendiente: corte de Wi-Fi y reinicio (cubierto por tests).
 
 ## Etapa 4 — Más adelante (solo anotado)
 - Varios runners / escalabilidad.

@@ -17,9 +17,13 @@ import { TurnGuard } from '../checkpoint/turnGuard.js';
 import { availableChecks, runChecks, type CheckResult } from '../verify/verify.js';
 import { assess } from '../policy/risk.js';
 import type { AwakeState, KeepAwake } from '../system/keepAwake.js';
-import type { StateStore } from '../state/store.js';
+import type { SavedSession, StateStore } from '../state/store.js';
+import type { Project, ProjectRegistry } from '../projects/registry.js';
+import { createWorktree } from '../projects/worktree.js';
+import { assertUnchanged, executeMerge, MergeError, planMerge } from '../projects/merge.js';
 import { PendingRegistry } from '../bridge/pending.js';
 import { LEVELS, type Decision, type Level } from '../policy/types.js';
+import { isProtectedBranch } from '../policy/branches.js';
 import { isInside, resolvePath } from '../policy/paths.js';
 import {
   ClaudeSession,
@@ -27,6 +31,9 @@ import {
   type PermissionAnswer,
   type PermissionRequest,
   type Question,
+  type SessionHooks,
+  type SessionLike,
+  type SessionOptions,
 } from '../claude/session.js';
 import { detectNumberedOptions, truncate } from './format.js';
 import { Outbox } from './outbox.js';
@@ -35,6 +42,7 @@ const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const MODEL_RE = /^(opus|sonnet|haiku|fable|claude-[a-z0-9.-]+)(\[1m\])?$/i;
 const COMMANDS: [string, string][] = [
   ['conectar', 'Elegir proyecto y abrir sesión'],
+  ['proyectos', 'Proyectos registrados y su estado'],
   ['nueva', '<proyecto> <tarea> — conectar y mandar tarea'],
   ['estado', 'Sesión, nivel, pendientes y uso'],
   ['nivel', 'basico | intermedio | absoluto'],
@@ -45,12 +53,14 @@ const COMMANDS: [string, string][] = [
   ['clear', 'Conversación nueva (misma sesión)'],
   ['compact', 'Resumir la conversación'],
   ['rollback', 'Volver a un punto de restauración'],
+  ['merge', 'Integrar la rama en la base (si el proyecto lo permite)'],
   ['pausa', 'Pausar y retener mis mensajes'],
   ['seguir', 'Reanudar'],
   ['stop', 'Cortar y cerrar la sesión'],
   ['soltar', 'Cerrar aquí y seguir en la laptop'],
   ['vscode', 'Abrir el proyecto en VS Code'],
   ['log', 'Últimas líneas del log'],
+  ['reiniciar', 'Reiniciar el bot y reabrir la sesión'],
   ['panico', 'Apagar todo y bloquear el bot'],
   ['ayuda', 'Lista de comandos'],
 ];
@@ -59,6 +69,11 @@ const COMMANDS: [string, string][] = [
 const STRIP_ENV = ['TELEGRAM_TOKEN', 'WORKDEV_ROOT', 'DEFAULT_LEVEL', 'APPROVAL_TIMEOUT_MIN', 'ABUSE_MAX_PER_MIN', 'STATE_DIR'];
 /** Códigos incorrectos seguidos que activan el candado. */
 const MAX_CODE_FAILURES = 5;
+/** Código de salida que le pide al lanzador volver a levantar el bot. */
+export const RESTART_CODE = 10;
+const TICK_MS = 5_000;
+/** Un hueco así entre dos latidos solo se explica porque la laptop se suspendió. */
+const SUSPEND_GAP_MS = 90_000;
 
 const AWAKE_TEXT: Record<AwakeState, string> = {
   awake: 'Laptop: enchufada, no se suspende',
@@ -74,8 +89,12 @@ export interface BotDeps {
   audit: AuditLog;
   redactor: Redactor;
   awake: KeepAwake;
+  registry: ProjectRegistry;
   /** Se llama al apagar por /panico. */
   onShutdown: (code: number) => void;
+  /** Solo para tests: sesión falsa y servidor de Telegram falso. */
+  createSession?: (opts: SessionOptions, hooks: SessionHooks) => SessionLike;
+  apiRoot?: string;
 }
 
 /** Bot de Telegram + orquestación de la sesión de Claude. */
@@ -86,8 +105,21 @@ export class OmniBot {
   private readonly guard: RateGuard;
   private owner: number | null;
   private readonly pairingCode = String(randomInt(100000, 1000000));
-  private session: ClaudeSession | null = null;
+  private session: SessionLike | null = null;
+  /** Carpeta de trabajo: el proyecto o un worktree suyo. */
   private project: string | null = null;
+  private projectDef: Project | null = null;
+  /** Elección pendiente sobre un repo con cambios sin commit. */
+  private proposal: { id: string; project: Project; task: string } | null = null;
+  /** Sesión reabierta tras un reinicio que espera Continuar o Cerrar. */
+  private restored: SessionLike | null = null;
+  /** Al apagar, la sesión guardada se conserva para reabrirla. */
+  private stopping = false;
+  private lastSaved: string | null = null;
+  private tickTimer: NodeJS.Timeout | null = null;
+  private lastTick = Date.now();
+  private lastContact: Date | null = null;
+  private readonly bootedAt = new Date();
   private level: Level;
   private paused = false;
   private held: string[] = [];
@@ -116,7 +148,12 @@ export class OmniBot {
 
   constructor(private readonly deps: BotDeps) {
     const { config } = deps;
-    this.bot = new Bot(config.TELEGRAM_TOKEN);
+    this.bot = new Bot(config.TELEGRAM_TOKEN, deps.apiRoot ? { client: { apiRoot: deps.apiRoot } } : {});
+    this.bot.api.config.use(async (prev, method, payload, signal) => {
+      const res = await prev(method, payload, signal);
+      this.lastContact = new Date();
+      return res;
+    });
     this.owner = deps.store.getOwner();
     this.level = config.defaultLevel;
     this.guard = new RateGuard(config.ABUSE_MAX_PER_MIN);
@@ -130,17 +167,99 @@ export class OmniBot {
       console.log(`\n🔑 Código de emparejamiento: ${this.pairingCode}\n   En Telegram envía al bot:  /start ${this.pairingCode}\n`);
     }
     await this.bot.api.setMyCommands(COMMANDS.map(([command, description]) => ({ command, description })));
+    const missed = (await this.bot.api.getWebhookInfo()).pending_update_count;
     await this.bot.start({
       drop_pending_updates: true,
       onStart: (me) => {
         console.log(`omniclaude escuchando como @${me.username} (raíz: ${this.deps.config.WORKDEV_ROOT}).`);
-        if (this.owner !== null) void this.outbox.now('🟢 omniclaude encendido. /conectar para empezar.');
+        this.detach(this.announce(missed));
       },
     });
   }
 
-  /** Detiene el bot y cierra la sesión. */
+  /** Avisa que el bot arrancó y reabre la sesión que estaba abierta, sin mandarle nada a Claude. */
+  private async announce(missed: number): Promise<void> {
+    const saved = this.deps.store.getSession();
+    const lost = missed > 0 ? `\n📭 Llegaron ${missed} mensaje(s) con el bot apagado y no los procesé: repítelos si hacen falta.` : '';
+    const usable = saved && this.owner !== null && isInside(saved.dir, this.deps.config.WORKDEV_ROOT) && existsSync(saved.dir);
+    if (usable) await this.restore(saved, lost);
+    else await this.outbox.now(`🟢 omniclaude encendido. /conectar para empezar.${lost}`);
+    this.lastTick = Date.now();
+    this.tick();
+    this.tickTimer = setInterval(() => {
+      this.tick();
+    }, TICK_MS);
+  }
+
+  private async restore(saved: SavedSession, lost: string): Promise<void> {
+    // Absoluto pide código cada vez: un reinicio no lo hereda.
+    this.level = saved.level === 'absoluto' ? 'intermedio' : saved.level;
+    await this.openSession(this.deps.registry.forPath(saved.project), saved.dir, {
+      ...(saved.sessionId ? { resumeId: saved.sessionId } : {}),
+      ...(saved.model ? { model: saved.model } : {}),
+    });
+    this.restored = this.session;
+    this.paused = saved.paused;
+    const lines = ['🟢 El bot se reinició y reabrí tu sesión. Claude no hará nada hasta que se lo digas.'];
+    if (saved.busy) lines.push('Estaba trabajando: el turno quedó a medias.');
+    if (saved.pending.length > 0) lines.push(`Caducó lo que esperaba tu respuesta: ${saved.pending.join('; ')}. Si continúas, Claude lo vuelve a pedir.`);
+    if (saved.level === 'absoluto') lines.push('Absoluto se apagó: estás en intermedio.');
+    if (saved.paused) lines.push('Sigue en pausa.');
+    lines.push('Si ya la retomaste en la laptop, pulsa Cerrar.');
+    await this.outbox.now(lines.join('\n') + lost, new InlineKeyboard().text('▶️ Continuar', 's:c').text('⏹️ Cerrar', 's:x'));
+  }
+
+  /** Latido: guarda el estado, detecta suspensiones y vence por hora de reloj. */
+  private tick(): void {
+    const now = Date.now();
+    const gap = now - this.lastTick;
+    this.lastTick = now;
+    if (gap > SUSPEND_GAP_MS) {
+      this.deps.audit.write('session', { event: 'suspended', seconds: Math.round(gap / 1000) });
+      void this.outbox.now(`😴 La laptop estuvo suspendida unos ${Math.round(gap / 60_000)} min. Ya estoy de vuelta.`);
+    }
+    this.pending.expireOverdue();
+    if (this.absoluteUntil && now >= this.absoluteUntil.getTime()) this.expireAbsolute();
+    this.persist();
+    try {
+      this.deps.store.setHeartbeat(this.lastContact);
+    } catch (err) {
+      console.error('No pude escribir el latido:', errorText(err)); // otro proceso lo está leyendo: se reintenta
+    }
+  }
+
+  /** Guarda la sesión abierta si cambió algo. */
+  private persist(): void {
+    if (this.stopping) return;
+    const s = this.session;
+    const saved: SavedSession | null =
+      s && !s.isClosed && this.project && this.projectDef
+        ? {
+            project: this.projectDef.path,
+            dir: this.project,
+            sessionId: s.sessionId,
+            level: this.level,
+            model: s.model ?? null,
+            paused: this.paused,
+            busy: s.busy || s.runningAgents > 0,
+            pending: this.pending.list().map((p) => p.label),
+          }
+        : null;
+    const json = JSON.stringify(saved);
+    if (json === this.lastSaved) return;
+    try {
+      this.deps.store.setSession(saved);
+      this.lastSaved = json;
+    } catch (err) {
+      this.deps.audit.write('error', { where: 'estado', message: errorText(err) }); // se reintenta en el próximo latido
+    }
+  }
+
+  /** Detiene el bot y cierra la sesión (queda guardada para reabrirla). */
   async stop(reason: string): Promise<void> {
+    this.persist();
+    this.stopping = true;
+    if (this.tickTimer) clearInterval(this.tickTimer);
     this.pending.cancelAll();
     this.working?.abort();
     if (this.absoluteTimer) clearTimeout(this.absoluteTimer);
@@ -189,6 +308,7 @@ export class OmniBot {
 
     bot.command('ayuda', (ctx) => ctx.reply(COMMANDS.map(([c, d]) => `/${c} — ${d}`).join('\n')));
     bot.command('conectar', (ctx) => this.cmdConnect(ctx.match.trim()));
+    bot.command('proyectos', () => this.cmdProjects());
     bot.command('nueva', (ctx) => this.cmdNew(ctx.match.trim()));
     bot.command('estado', () => this.cmdStatus());
     bot.command('nivel', (ctx) => this.cmdLevel(ctx.match.trim()));
@@ -205,6 +325,10 @@ export class OmniBot {
     bot.command('vscode', () => this.cmdVscode());
     bot.command('log', () => this.cmdLog());
     bot.command('rollback', () => this.cmdRollback());
+    bot.command('merge', () => {
+      this.detach(this.mergeFlow());
+    });
+    bot.command('reiniciar', () => this.cmdRestart());
     bot.command('panico', () => this.panic('/panico desde Telegram'));
 
     bot.on('callback_query:data', (ctx) => this.onCallback(ctx));
@@ -275,13 +399,38 @@ export class OmniBot {
       const dir = this.projectListing[Number(a)];
       if (dir) {
         accepted = true;
-        await this.connect(dir);
+        await this.connect(this.deps.registry.forPath(dir));
       }
     } else if (kind === 'r') {
       const id = this.resumeListing[Number(a)];
-      if (id && this.project) {
+      if (id && this.project && this.projectDef) {
         accepted = true;
-        await this.openSession(this.project, id);
+        const blocker = this.switchBlocker();
+        if (blocker) await this.outbox.now(blocker);
+        else await this.openSession(this.projectDef, this.project, { resumeId: id });
+      }
+    } else if (kind === 'w') {
+      const p = this.proposal;
+      if (p?.id === a) {
+        accepted = true;
+        this.proposal = null;
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
+        if (b === 'h') await this.openWithTask(p.project, p.project.path, p.task);
+        else if (b === 'w') this.detach(this.openInWorktree(p.project, p.task));
+        else await this.outbox.now('Cancelado: no abrí nada.');
+      }
+    } else if (kind === 's') {
+      const s = this.restored;
+      this.restored = null;
+      if (s && this.session === s) {
+        accepted = true;
+        await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => undefined);
+        if (a === 'c') {
+          this.paused = false;
+          s.send('El bot se reinició y tu turno pudo quedar a medias. Revisa el estado real (git status, archivos) antes de repetir nada y continúa. Si algo esperaba permiso o respuesta, vuelve a pedirlo.');
+        } else {
+          await s.close('cerrada tras el reinicio');
+        }
       }
     } else if (kind === 'b' || kind === 'y' || kind === 'n') {
       accepted = true;
@@ -304,29 +453,34 @@ export class OmniBot {
   // Proyecto y sesión
   // -------------------------------------------------------------------------
 
-  private listProjects(): string[] {
-    const root = this.deps.config.WORKDEV_ROOT;
-    return readdirSync(root)
+  /** Carpetas que se pueden abrir: primero las registradas. */
+  private listProjects(): Project[] {
+    const { registry, config } = this.deps;
+    const root = config.WORKDEV_ROOT;
+    const registered = registry.projects.filter((p) => existsSync(p.path));
+    const others = readdirSync(root)
       .filter((n) => !n.startsWith('.') && statSync(join(root, n)).isDirectory())
       .sort((x, y) => x.localeCompare(y))
-      .slice(0, 40);
+      .map((n) => registry.forPath(join(root, n)))
+      .filter((p) => !p.registered);
+    return [...registered, ...others].slice(0, 40);
   }
 
-  private async cmdConnect(name: string): Promise<void> {
+  private async cmdConnect(name: string, task = ''): Promise<void> {
     const projects = this.listProjects();
     if (name) {
-      const match = projects.find((p) => p.toLowerCase() === name.toLowerCase());
+      const match = projects.find((p) => p.name.toLowerCase() === name.toLowerCase());
       if (!match) {
         await this.outbox.now(`No encontré "${name}" en ${this.deps.config.WORKDEV_ROOT}.`);
         return;
       }
-      await this.connect(join(this.deps.config.WORKDEV_ROOT, match));
+      await this.connect(match, task);
       return;
     }
-    this.projectListing = projects.map((p) => join(this.deps.config.WORKDEV_ROOT, p));
+    this.projectListing = projects.map((p) => p.path);
     const kb = new InlineKeyboard();
     projects.forEach((p, i) => {
-      kb.text(p, `c:${i}`);
+      kb.text(p.registered ? `⭐ ${p.name}` : p.name, `c:${i}`);
       if (i % 2 === 1) kb.row();
     });
     await this.outbox.now('📂 ¿Qué proyecto abro?', kb);
@@ -338,20 +492,77 @@ export class OmniBot {
       await this.outbox.now('Uso: /nueva <proyecto> <tarea>');
       return;
     }
-    await this.cmdConnect(name);
-    if (this.session && this.project?.toLowerCase().endsWith(name.toLowerCase())) await this.onText(task.join(' '));
+    await this.cmdConnect(name, task.join(' '));
   }
 
-  private async connect(dir: string): Promise<void> {
-    const root = this.deps.config.WORKDEV_ROOT;
-    if (!isInside(dir, root) || !existsSync(dir)) {
-      await this.outbox.now('Esa carpeta no está dentro de la raíz permitida.');
+  /** Motivo por el que no se puede cambiar de sesión ahora, o null. */
+  private switchBlocker(): string | null {
+    if (this.idle()) return null;
+    return `🚧 Claude está trabajando en ${this.projectDef?.name ?? this.project ?? 'otro proyecto'}: no abrí nada. Espera a que termine, o usa /pausa o /stop y repite.`;
+  }
+
+  private async connect(project: Project, task = ''): Promise<void> {
+    const blocker = this.switchBlocker();
+    if (blocker) {
+      await this.outbox.now(blocker);
       return;
     }
-    await this.openSession(dir);
+    const dir = project.path;
+    if (!isInside(dir, this.deps.config.WORKDEV_ROOT) || !existsSync(dir)) {
+      await this.outbox.now('Esa carpeta no existe o no está dentro de la raíz permitida.');
+      return;
+    }
+    const dirty = gitDirtyCount(dir);
+    if (dirty > 0 && (await new CheckpointStore(dir).isSupported())) {
+      const id = this.pending.newId();
+      this.proposal = { id, project, task };
+      const kb = new InlineKeyboard().text('📂 Seguir aquí', `w:${id}:h`).text('🌿 Usar worktree', `w:${id}:w`).row().text('Cancelar', `w:${id}:x`);
+      await this.outbox.now(
+        `⚠️ ${project.name} tiene ${dirty} archivo(s) con cambios sin commit (rama ${readBranch(dir) ?? '?'}).\n\n• Seguir aquí: Claude trabaja encima de esos cambios.\n• Worktree: copia aparte con una rama nueva desde ${project.baseBranch}; tus cambios no se tocan. No incluye .env ni node_modules.`,
+        kb,
+      );
+      return;
+    }
+    await this.openWithTask(project, dir, task);
   }
 
-  private async openSession(dir: string, resumeId?: string): Promise<void> {
+  private async openWithTask(project: Project, dir: string, task: string): Promise<void> {
+    const blocker = this.switchBlocker();
+    if (blocker) {
+      await this.outbox.now(blocker);
+      return;
+    }
+    await this.openSession(project, dir);
+    if (task) this.session?.send(task);
+  }
+
+  private async openInWorktree(project: Project, task: string): Promise<void> {
+    await this.outbox.now('🌿 Creando el worktree…');
+    const wt = await createWorktree(project, this.deps.config.WORKDEV_ROOT, task, this.gitEnv());
+    this.deps.audit.write('session', { event: 'worktree', ...wt });
+    await this.outbox.now(`🌿 Rama ${wt.branch} (desde ${wt.from}) en ${wt.dir}\nNo la borro sola. Cuando ya no la uses, en la laptop:\ngit -C "${project.path}" worktree remove "${wt.dir}"`);
+    await this.openWithTask(project, wt.dir, task);
+  }
+
+  private async cmdProjects(): Promise<void> {
+    const { projects } = this.deps.registry;
+    if (projects.length === 0) {
+      await this.outbox.now('No hay proyectos registrados (.omniclaude/projects.json en la laptop). /conectar abre cualquier carpeta con las reglas generales.');
+      return;
+    }
+    const lines = projects.map((p) => {
+      const mark = this.session && this.projectDef?.path === p.path ? '▶️' : '•';
+      if (!existsSync(p.path)) return `${mark} ${p.name}: ⚠️ no existe la carpeta`;
+      const branch = readBranch(p.path);
+      const dirty = gitDirtyCount(p.path);
+      const git = branch ? `rama ${branch}${dirty > 0 ? `, ${dirty} sin commit` : ', limpio'}` : 'sin git (no hay checkpoints ni absoluto)';
+      return `${mark} ${p.name}: ${git}\n   Protegidas: ${[p.baseBranch, ...p.protectedBranches].join(', ')} · /merge ${p.allowMerge ? 'activado' : 'apagado'}`;
+    });
+    await this.outbox.now(`📁 Proyectos\n${lines.join('\n')}\n\n/nueva <proyecto> <tarea> para empezar.`);
+  }
+
+  private async openSession(project: Project, dir: string, opts: { resumeId?: string; model?: string } = {}): Promise<void> {
+    const { resumeId, model } = opts;
     if (this.session) {
       const prev = this.session;
       this.session = null;
@@ -362,9 +573,12 @@ export class OmniBot {
     this.leaveAbsolute();
     this.notes = [];
     this.project = dir;
+    this.projectDef = project;
+    this.proposal = null;
+    this.restored = null;
     this.paused = false;
     this.held = [];
-    this.loadProjectSecrets(dir);
+    for (const d of new Set([dir, project.path])) this.loadProjectSecrets(d);
 
     const { config } = this.deps;
     const store = new CheckpointStore(dir);
@@ -372,21 +586,26 @@ export class OmniBot {
     this.turnGuard = hasGit
       ? new TurnGuard(store, (scripts, signal) => runChecks(dir, scripts, this.childEnv(), config.CHECK_TIMEOUT_MIN * 60_000, signal))
       : null;
-    const session = new ClaudeSession(
+    const create = this.deps.createSession ?? ((o, h) => new ClaudeSession(o, h));
+    const session = create(
       {
         projectRoot: dir,
         level: this.level,
-        baseBranch: config.BASE_BRANCH,
-        verifyScripts: config.VERIFY_SCRIPTS,
+        baseBranch: project.baseBranch,
+        protectedBranches: project.protectedBranches,
+        extraRules: project.rules,
+        verifyScripts: project.verifyScripts,
         maxTurns: config.MAX_TURNS,
         stripEnv: STRIP_ENV,
         ...(resumeId ? { resumeId } : {}),
+        ...(model ? { model } : {}),
       },
       this.sessionHooks(),
     );
     this.session = session;
     session.start();
     this.armSessionTimer(session);
+    this.persist();
     this.deps.audit.write('session', { event: 'open', dir, resumeId, level: this.level });
 
     const branch = readBranch(dir);
@@ -396,7 +615,7 @@ export class OmniBot {
       `Rama: ${branch ?? '(no es repo git)'} · Nivel: ${this.level}`,
       resumeId ? `Retomando sesión ${resumeId.slice(0, 8)}…` : 'Sesión nueva. Escribe tu instrucción.',
     ];
-    if (branch === config.BASE_BRANCH) lines.push(`⚠️ Estás en ${config.BASE_BRANCH}: pídele a Claude que cree una rama de trabajo.`);
+    if (isProtectedBranch(branch, project.baseBranch, project.protectedBranches)) lines.push(`⚠️ Estás en ${branch ?? ''} (protegida): Claude creará una rama de trabajo antes de cambiar algo.`);
     if (!hasGit) lines.push('⚠️ No es la raíz de un repo git: aquí no hay checkpoints, /rollback ni nivel absoluto.');
     if (dirty > 0) lines.push(`⚠️ Hay ${dirty} archivo(s) con cambios sin commit.`);
     await this.outbox.now(lines.join('\n'));
@@ -433,7 +652,7 @@ export class OmniBot {
     }
   }
 
-  private armSessionTimer(session: ClaudeSession): void {
+  private armSessionTimer(session: SessionLike): void {
     if (this.sessionTimer) clearTimeout(this.sessionTimer);
     this.sessionTimer = setTimeout(() => {
       if (this.session === session) {
@@ -443,7 +662,7 @@ export class OmniBot {
     }, this.deps.config.MAX_SESSION_MIN * 60_000);
   }
 
-  private sessionHooks(): ConstructorParameters<typeof ClaudeSession>[1] {
+  private sessionHooks(): SessionHooks {
     return {
       onText: async (text, fromSub) => {
         if (fromSub) {
@@ -492,12 +711,13 @@ export class OmniBot {
         const s = this.session;
         if (s && s.isClosed) {
           this.session = null;
+          this.persist();
           this.pending.cancelAll();
           this.working?.abort();
           this.leaveAbsolute();
           this.deps.audit.write('session', { event: 'closed', reason, sessionId: s.sessionId });
           const resume = s.sessionId ? `\nPara seguir en la laptop:\ncd "${s.projectRoot}"\nclaude --resume ${s.sessionId}` : '';
-          await this.outbox.now(`⏹️ Sesión cerrada (${reason}).${resume}`);
+          await this.outbox.now(this.stopping && !this.deps.store.getLock() ? `⏹️ Bot apagándose (${reason}). Guardé la sesión y la reabro al volver.` : `⏹️ Sesión cerrada (${reason}).${resume}`);
         }
       },
       onPolicy: (toolName, input, decision) => {
@@ -525,7 +745,8 @@ export class OmniBot {
     const kb = new InlineKeyboard().text('✅ Aprobar', `p:${id}:a`).text('❌ Rechazar', `p:${id}:r`).row().text('💬 Rechazar y explicar', `p:${id}:e`);
     this.deps.audit.write('approval_request', { id, toolName: req.toolName, input: req.input, reason: req.reason, sensitive: req.sensitive });
     // La espera se registra antes de enviar: un clic muy rápido no se pierde.
-    const waiting = this.pending.wait<string>(`p:${id}`, `permiso ${req.toolName}`, this.timeoutMs(), signal);
+    const what = truncate(this.deps.redactor.redact(describeInput(req.toolName, req.input)).replace(/\s+/g, ' '), 80);
+    const waiting = this.pending.wait<string>(`p:${id}`, `permiso ${req.toolName} ${what}`, this.timeoutMs(), signal);
     await this.outbox.now(body, kb);
     const r = await waiting;
     let answer: PermissionAnswer;
@@ -606,8 +827,18 @@ export class OmniBot {
     return env;
   }
 
+  /** Entorno para el git del bot: sin secretos y sin la marca que bloquea el push a la base. */
+  private gitEnv(): NodeJS.ProcessEnv {
+    return { ...this.childEnv(), OMNICLAUDE: undefined };
+  }
+
   private promptContext(): string {
     const lines = [`Nivel de control actual: ${this.level}.`];
+    const p = this.projectDef;
+    if (p) {
+      const pattern = p.workBranch.replaceAll('{fecha}', 'AAAA-MM-DD').replaceAll('{tarea}', 'tarea-corta');
+      lines.push(`Ramas protegidas: ${[p.baseBranch, ...p.protectedBranches].join(', ')}. Si estás en una, crea antes una rama de trabajo "${pattern}" desde origin/${p.baseBranch}. Si ya estás en una rama de trabajo, sigue en ella.`);
+    }
     if (this.level === 'absoluto') {
       lines.push(
         'Trabajas con mucha autonomía: antes de cada acción relevante (dependencias, borrados, push, scripts) escribe en una o dos líneas sus pros, contras, riesgo y cómo se vuelve atrás.',
@@ -701,12 +932,12 @@ export class OmniBot {
   }
 
   /** Corre algo que no debe mezclarse con Claude trabajando; al final suelta los mensajes guardados. */
-  private async exclusive(fn: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  private async exclusive<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const ac = new AbortController();
     const session = this.session;
     this.working = ac;
     try {
-      await fn(ac.signal);
+      return await fn(ac.signal);
     } finally {
       if (this.working === ac) this.working = null;
       if (this.held.length > 0 && !this.paused && session && this.session === session && !session.isClosed) {
@@ -752,7 +983,7 @@ export class OmniBot {
       return;
     }
     await this.exclusive(async (signal) => {
-      const scripts = availableChecks(dir, config.ABSOLUTE_CHECKS);
+      const scripts = availableChecks(dir, this.projectDef?.checks ?? config.ABSOLUTE_CHECKS);
       let red: CheckResult[] = [];
       guard.reset();
       guard.baseline = [];
@@ -767,8 +998,7 @@ export class OmniBot {
       session.setLevel('absoluto');
       this.absoluteUntil = new Date(Date.now() + config.ABSOLUTE_MAX_MIN * 60_000);
       this.absoluteTimer = setTimeout(() => {
-        this.leaveAbsolute();
-        void this.outbox.now('⏱️ Terminó el tiempo de absoluto: volví a intermedio.');
+        this.expireAbsolute();
       }, config.ABSOLUTE_MAX_MIN * 60_000);
       audit.write('security', { event: 'absolute_on', dir, baseline: guard.baseline });
       const lines = [`🚀 Nivel absoluto por ${config.ABSOLUTE_MAX_MIN} min en ${dir}.`];
@@ -776,6 +1006,62 @@ export class OmniBot {
       if (red.length > 0) lines.push(`Ya fallaban y no los tomo en cuenta: ${red.map((r) => r.script).join(', ')}.`);
       await this.outbox.now(lines.join('\n'));
     });
+  }
+
+  private expireAbsolute(): void {
+    this.leaveAbsolute();
+    void this.outbox.now('⏱️ Terminó el tiempo de absoluto: volví a intermedio.');
+  }
+
+  /** /merge: verifica la rama, muestra qué entra, pide el código e integra en la base. */
+  private async mergeFlow(): Promise<void> {
+    const { project: dir, projectDef: def, session } = this;
+    if (!dir || !def || !session) {
+      await this.outbox.now('Primero /conectar.');
+      return;
+    }
+    if (!def.allowMerge) {
+      await this.outbox.now(`🔒 /merge está apagado en ${def.name}. Alternativa: pídele a Claude un pull request y haz el merge en la app de GitHub.\nPara activarlo, en la laptop: "allowMerge": true en .omniclaude/projects.json y omni restart.`);
+      return;
+    }
+    if (!this.deps.store.getTotp()) {
+      await this.outbox.now('🔒 /merge necesita el código. En la laptop: omni totp');
+      return;
+    }
+    if (!this.idle()) {
+      await this.outbox.now('Claude está trabajando. Espera a que termine (o /pausa) y repite /merge.');
+      return;
+    }
+    const env = this.gitEnv();
+    const ready = await this.exclusive(async (signal) => {
+      const plan = await planMerge(dir, def, env);
+      const scripts = availableChecks(dir, def.checks);
+      if (!scripts.some((s) => /test/i.test(s))) throw new MergeError('El proyecto no tiene un script de tests que verificar: no hago el merge.');
+      await this.outbox.now(`🔎 Verifico ${plan.branch} antes del merge: ${scripts.join(', ')}…`);
+      const results = await runChecks(dir, scripts, this.childEnv(), this.deps.config.CHECK_TIMEOUT_MIN * 60_000, signal);
+      if (signal.aborted) throw new MergeError('Merge cancelado.');
+      const failed = results.filter((r) => !r.ok);
+      if (failed.length > 0) throw new MergeError(`No hice el merge: falló ${failed.map((r) => r.script).join(', ')}.\n\n${failTail(failed)}`);
+      await assertUnchanged(dir, plan, env);
+      return { plan, scripts };
+    });
+    const { plan, scripts } = ready;
+    const lines = [
+      `🔀 ${plan.branch} → ${plan.base} en ${def.name}`,
+      `✅ En verde: ${scripts.join(', ')}`,
+      `Commits (${plan.commits.length}):\n${shorten(plan.commits, 15)}`,
+      `Archivos (${plan.files.length}):\n${shorten(plan.files, 20)}`,
+    ];
+    if (plan.delicate.length > 0) lines.push(`⚠️ Cambia configuración de tests, build o CI. Revísalo antes de confirmar:\n${shorten(plan.delicate, 10)}`);
+    await this.outbox.now(lines.join('\n\n'));
+    if (!(await this.askCode(`hacer el merge a ${plan.base}`))) {
+      await this.outbox.now('No hice el merge.');
+      return;
+    }
+    if (this.session !== session || !this.idle()) throw new MergeError('La sesión cambió o Claude está trabajando. Repite /merge.');
+    const sha = await this.exclusive(() => executeMerge(dir, plan, env));
+    this.deps.audit.write('security', { event: 'merge', project: def.name, branch: plan.branch, base: plan.base, before: plan.baseSha, sha });
+    await this.outbox.now(`✅ Merge hecho y subido: ${plan.base} está en ${sha.slice(0, 8)} (antes ${plan.baseSha.slice(0, 8)}).\nPara deshacerlo sin reescribir historia: git revert -m 1 ${sha.slice(0, 8)}`);
   }
 
   /** Vuelve a intermedio si estaba en absoluto. */
@@ -913,6 +1199,8 @@ export class OmniBot {
         `Costo estimado (no se cobra con suscripción): $${s.costUsd.toFixed(2)}`,
       );
     }
+    const contact = this.lastContact ? `hace ${Math.round((Date.now() - this.lastContact.getTime()) / 1000)} s` : 'sin datos';
+    lines.push(`Bot: encendido hace ${minutesSince(this.bootedAt)} min · Telegram: ${contact}`);
     if (this.working) lines.push('🔎 Verificando o restaurando el proyecto');
     lines.push(AWAKE_TEXT[this.deps.awake.state]);
     const pend = this.pending.list();
@@ -1019,6 +1307,13 @@ export class OmniBot {
     await this.session.close('/stop');
   }
 
+  private async cmdRestart(): Promise<void> {
+    this.deps.audit.write('command', { cmd: 'reiniciar' });
+    await this.outbox.now('🔄 Reiniciando. Vuelvo en unos segundos (hasta 5 min si me abriste a mano con pnpm start).');
+    this.deps.onShutdown(RESTART_CODE);
+    await this.stop('reinicio');
+  }
+
   private async cmdRelease(): Promise<void> {
     if (!this.session) { await this.outbox.now('No hay sesión activa.'); return; }
     await this.session.close('/soltar: sigue en la laptop');
@@ -1054,9 +1349,12 @@ export class OmniBot {
     this.deps.store.setLock(reason);
     this.deps.audit.write('security', { event: 'panic', reason });
     console.error(`🚨 PÁNICO: ${reason}. Bot bloqueado; desbloquea en la laptop con "pnpm unlock".`);
-    await this.outbox.now(`🚨 Bot apagado y bloqueado (${reason}).\nSolo se desbloquea en la laptop con: pnpm unlock`).catch(() => null);
-    await this.stop('pánico').catch(() => undefined);
+    // Sin red no se espera el aviso: apagar es lo primero.
+    const notice = this.outbox.now(`🚨 Bot apagado y bloqueado (${reason}).\nSolo se desbloquea en la laptop con: omni unlock`).catch(() => null);
+    await Promise.race([notice, new Promise((r) => setTimeout(r, 5_000))]);
     this.deps.onShutdown(2);
+    await this.stop('pánico').catch(() => undefined);
+    this.deps.store.setSession(null); // tras un pánico no se reabre nada
   }
 }
 
@@ -1083,6 +1381,11 @@ function errorText(err: unknown): string {
 /** Salida final de los scripts que fallaron. */
 function failTail(failed: CheckResult[]): string {
   return failed.map((r) => `── ${r.script}\n${r.tail.slice(-900)}`).join('\n\n');
+}
+
+function shorten(items: string[], max: number): string {
+  const shown = items.slice(0, max).map((x) => `• ${truncate(x, 120)}`);
+  return items.length > max ? `${shown.join('\n')}\n… y ${items.length - max} más` : shown.join('\n');
 }
 
 function listChanges(changes: Change[]): string {

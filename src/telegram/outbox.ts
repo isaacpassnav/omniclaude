@@ -10,6 +10,9 @@ interface Item {
   groupable: boolean;
 }
 
+/** Cuánto se insiste sin red antes de descartar un mensaje. */
+const OFFLINE_LIMIT_MS = 2 * 3_600_000;
+
 /**
  * Único punto de salida hacia Telegram: redacta, agrupa textos seguidos (ventana corta),
  * parte mensajes largos, respeta el orden y reintenta ante límites de Telegram (429).
@@ -91,24 +94,26 @@ export class Outbox {
   }
 
   private async sendWithRetry(chatId: number, text: string, keyboard?: InlineKeyboard): Promise<number | null> {
-    for (let attempt = 0; attempt < 5; attempt++) {
+    const deadline = Date.now() + OFFLINE_LIMIT_MS;
+    let limited = 0;
+    for (let attempt = 0; ; attempt++) {
       try {
         const m = await this.api.sendMessage(chatId, text, keyboard ? { reply_markup: keyboard } : {});
         return m.message_id;
       } catch (err) {
-        if (err instanceof GrammyError && err.error_code === 429) {
+        if (err instanceof GrammyError && err.error_code === 429 && limited++ < 5) {
           const wait = (err.parameters.retry_after ?? 2) * 1000;
           await new Promise((r) => setTimeout(r, wait));
           continue;
         }
-        if (attempt < 4 && !(err instanceof GrammyError)) {
-          await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt)); // red caída: backoff
+        if (!(err instanceof GrammyError) && Date.now() < deadline) {
+          // Red caída: se insiste para no perder un pedido de permiso; el orden se mantiene.
+          await new Promise((r) => setTimeout(r, Math.min(1000 * 2 ** attempt, 30_000)));
           continue;
         }
         console.error('No pude enviar a Telegram:', err instanceof Error ? err.message : err);
         return null;
       }
     }
-    return null;
   }
 }

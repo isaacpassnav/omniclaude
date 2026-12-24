@@ -21,6 +21,19 @@ describe('PendingRegistry', () => {
     vi.useRealTimers();
   });
 
+  it('tras una suspensión vence por hora de reloj aunque el temporizador no corriera', async () => {
+    const reg = new PendingRegistry();
+    const start = Date.now();
+    const clic = reg.wait<string>('s1', 'permiso', 60_000);
+    const latido = reg.wait<string>('s2', 'permiso', 60_000);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start + 61_000);
+    expect(reg.resolve('s1', 'aprobar')).toBe(false);
+    reg.expireOverdue();
+    clock.mockRestore();
+    await expect(clic).resolves.toEqual({ ok: false, reason: 'timeout' });
+    await expect(latido).resolves.toEqual({ ok: false, reason: 'timeout' });
+  });
+
   it('se cancela con AbortSignal', async () => {
     const reg = new PendingRegistry();
     const ac = new AbortController();

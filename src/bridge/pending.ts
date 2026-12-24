@@ -8,6 +8,8 @@ interface Entry {
   timer: NodeJS.Timeout | null;
   label: string;
   createdAt: number;
+  /** Hora de reloj: los temporizadores se congelan si la laptop se suspende. */
+  expiresAt: number | null;
 }
 
 /**
@@ -37,7 +39,7 @@ export class PendingRegistry {
       const timer = timeoutMs === null ? null : setTimeout(() => {
         settle({ ok: false, reason: 'timeout' });
       }, timeoutMs);
-      this.entries.set(id, { settle, timer, label, createdAt: Date.now() });
+      this.entries.set(id, { settle, timer, label, createdAt: Date.now(), expiresAt: timeoutMs === null ? null : Date.now() + timeoutMs });
       if (signal) {
         if (signal.aborted) settle({ ok: false, reason: 'aborted' });
         else signal.addEventListener('abort', () => {
@@ -51,8 +53,20 @@ export class PendingRegistry {
   resolve(id: string, value: unknown): boolean {
     const e = this.entries.get(id);
     if (!e) return false;
+    if (e.expiresAt !== null && Date.now() >= e.expiresAt) {
+      e.settle({ ok: false, reason: 'timeout' });
+      return false;
+    }
     e.settle({ ok: true, value });
     return true;
+  }
+
+  /** Vence lo que ya pasó su hora (p. ej. tras una suspensión). */
+  expireOverdue(): void {
+    const now = Date.now();
+    for (const e of [...this.entries.values()]) {
+      if (e.expiresAt !== null && now >= e.expiresAt) e.settle({ ok: false, reason: 'timeout' });
+    }
   }
 
   /** Indica si una espera sigue vigente. */

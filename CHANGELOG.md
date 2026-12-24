@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-23 — Etapa 3 (multiproyecto y resiliencia)
+- Registro de proyectos con ramas protegidas y reglas propias; `/proyectos`.
+- Una sola sesión activa: `/nueva` ya no corta a Claude si está trabajando.
+- Tras un reinicio se reabre la sesión y se elige Continuar o Cerrar; `/reiniciar` desde el celular.
+- Repo con cambios sin commit: opción de trabajar en un worktree.
+- `/merge` ejecutado por el bot con verificación y código TOTP (apagado por defecto).
+- El bot arranca también al desbloquear la pantalla y revive en 5 minutos si se cae.
+- Comando `omni` desde cualquier carpeta. Guía en `docs/guia-de-uso.md`.
+- Arreglos: un permiso pedido sin red ya no se pierde; una aprobación vencida no revive tras suspender;
+  reiniciar con una sesión sin mensajes ya no falla al reabrirla.
+
 ## 2026-12-23 — Etapa 2 (nivel absoluto) y arranque automático
 - `/nivel absoluto` con código TOTP (`pnpm totp`), caducidad y verificación tras cada turno.
 - Checkpoints en refs ocultas de git y `/rollback` con vista previa y deshacer.
