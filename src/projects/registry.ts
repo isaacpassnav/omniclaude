@@ -38,6 +38,7 @@ const ProjectSchema = z.strictObject({
   checks: z.array(ScriptName).optional(),
   rules: z.array(RuleSchema).default([]),
   allowMerge: z.boolean().default(false),
+  openWithoutCode: z.boolean().default(false),
 });
 
 const FileSchema = z.strictObject({
@@ -60,6 +61,8 @@ export interface Project {
   checks: readonly string[];
   rules: readonly ExtraRule[];
   allowMerge: boolean;
+  /** Se abre sin código TOTP. Solo para repos de prueba. */
+  openWithoutCode: boolean;
   registered: boolean;
 }
 
@@ -120,6 +123,7 @@ export class ProjectRegistry {
         checks: p.checks ?? defaults.checks,
         rules: p.rules,
         allowMerge: p.allowMerge,
+        openWithoutCode: p.openWithoutCode,
         registered: true,
       };
     });
@@ -144,6 +148,7 @@ export class ProjectRegistry {
         checks: this.defaults.checks,
         rules: [],
         allowMerge: false,
+        openWithoutCode: false,
         registered: false,
       }
     );

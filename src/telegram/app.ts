@@ -579,10 +579,10 @@ export class OmniBot {
     this.projectListing = projects.map((p) => p.path);
     const kb = new InlineKeyboard();
     projects.forEach((p, i) => {
-      kb.text(p.registered ? `⭐ ${p.name}` : `🔑 ${truncate(p.name, 30)}`, `c:${i}`);
+      kb.text(`${p.openWithoutCode ? '🔓' : '🔑'} ${truncate(p.name, 30)}`, `c:${i}`);
       if (i % 2 === 1) kb.row();
     });
-    await this.outbox.now('📂 ¿Qué proyecto abro?\n⭐ registrado · 🔑 pide tu código', kb);
+    await this.outbox.now('📂 ¿Qué proyecto abro?\n🔑 pide tu código · 🔓 se abre directo', kb);
   }
 
   private async cmdNew(args: string): Promise<void> {
@@ -611,22 +611,22 @@ export class OmniBot {
       return;
     }
     // Esperar el código no puede frenar la recepción de mensajes: es uno de ellos.
-    if (project.registered) await this.prepare(project, task);
+    if (project.openWithoutCode) await this.prepare(project, task);
     else this.detach(this.unlockAndPrepare(project, task));
   }
 
-  /** Lo que no está en projects.json se abre solo con el código TOTP. */
+  /** Todo proyecto se abre con el código TOTP, salvo los marcados `openWithoutCode`. */
   private async unlockAndPrepare(project: Project, task: string): Promise<void> {
     if (!this.deps.store.getTotp()) {
-      await this.outbox.now(`🔒 ${project.name} no está registrado y abrirlo pide código. En la laptop: omni totp`);
+      await this.outbox.now(`🔒 Abrir ${project.name} pide código. En la laptop: omni totp`);
       return;
     }
     // Un código recién aceptado (p. ej. el de madrugada) vale también para esto: no se puede repetir.
-    if (Date.now() - this.lastCodeAt > CODE_REUSE_MS && !(await this.askCode(`abrir ${project.name} (no registrado)`))) {
+    if (Date.now() - this.lastCodeAt > CODE_REUSE_MS && !(await this.askCode(`abrir ${project.name}`))) {
       await this.outbox.now('No abrí nada.');
       return;
     }
-    this.deps.audit.write('security', { event: 'unregistered_open', dir: project.path });
+    this.deps.audit.write('security', { event: 'code_open', dir: project.path });
     const blocker = this.switchBlocker();
     if (blocker) await this.outbox.now(blocker);
     else await this.prepare(project, task);

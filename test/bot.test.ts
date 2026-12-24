@@ -195,7 +195,7 @@ const last = (): FakeSession => {
   if (!s) throw new Error('No hay sesión');
   return s;
 };
-const registered = (): object[] => ['uno', 'dos'].map((name) => ({ name, path: join(root, name) }));
+const registered = (): object[] => ['uno', 'dos'].map((name) => ({ name, path: join(root, name), openWithoutCode: true }));
 function boot(projects: object[] = registered(), night = 'off'): { exit: number | null; bot: OmniBot; done: Promise<void> } {
   const config = loadConfig({ TELEGRAM_TOKEN: `123456:${'a'.repeat(35)}`, WORKDEV_ROOT: root, NIGHT_LOCK: night });
   const file = join(store.dir, 'projects.json');
@@ -272,7 +272,7 @@ describe('proyectos y sesión única', () => {
   });
 
   it('pasa a la sesión las reglas del proyecto registrado', async () => {
-    boot([{ name: 'Uno', path: join(root, 'uno'), protectedBranches: ['dev'], rules: [{ match: 'x', action: 'deny', reason: 'r' }] }]);
+    boot([{ name: 'Uno', path: join(root, 'uno'), openWithoutCode: true, protectedBranches: ['dev'], rules: [{ match: 'x', action: 'deny', reason: 'r' }] }]);
     await tg.waitFor(/encendido/);
     tg.say('/proyectos');
     expect(await tg.waitFor(/Proyectos/)).toMatch(/Uno: rama main, limpio[\s\S]*Protegidas: main, dev · \/merge apagado/);
@@ -481,23 +481,27 @@ describe('topes', () => {
   });
 });
 
-describe('proyectos sin registrar', () => {
-  it('piden el código; en las raíces extra solo se ofrecen repos git', async () => {
+describe('código para abrir proyectos', () => {
+  it('lo piden todos, también los registrados, salvo openWithoutCode; en las raíces extra solo se ofrecen repos git', async () => {
     store.setTotp(TOTP_SECRET, 0);
     mkdirSync(join(root, '.escritorio', 'personal'), { recursive: true });
     makeRepo(join('.escritorio', 'curso'));
-    boot([{ name: 'uno', path: join(root, 'uno') }]);
+    boot([{ name: 'uno', path: join(root, 'uno') }, { name: 'dos', path: join(root, 'dos'), openWithoutCode: true }]);
     await tg.waitFor(/encendido/);
     tg.say('/conectar');
     await tg.waitFor(/Qué proyecto abro/);
-    expect(tg.sent.at(-1)?.buttons.map((b) => b.text)).toEqual(['⭐ uno', '🔑 dos', '🔑 curso']);
+    expect(tg.sent.at(-1)?.buttons.map((b) => b.text)).toEqual(['🔑 uno', '🔓 dos', '🔑 curso']);
     tg.click('curso');
     await tg.waitFor(/Código de tu app.*abrir curso/);
     tg.say('no');
     await tg.waitFor(/No abrí nada/);
+    tg.say('/conectar uno');
+    await tg.waitFor(/Código de tu app.*abrir uno/);
+    tg.say('no');
+    await tg.waitFor(/No abrí nada/, 2);
     expect(sessions).toHaveLength(0);
     tg.say('/nueva curso explica el código');
-    await tg.waitFor(/Código de tu app/, 2);
+    await tg.waitFor(/Código de tu app/, 3);
     tg.say(totpCode(TOTP_SECRET, Math.floor(Date.now() / 30_000)));
     await tg.waitFor(/Conectado a .*curso/);
     await until(() => { expect(last().messages).toEqual(['explica el código']); });
@@ -579,7 +583,7 @@ describe('/merge desde Telegram', () => {
     git(repo, 'add', '-A');
     git(repo, 'commit', '-q', '-m', 'feat: x');
     store.setTotp(TOTP_SECRET, 0);
-    boot([{ name: 'uno', path: repo, allowMerge: true }]);
+    boot([{ name: 'uno', path: repo, allowMerge: true, openWithoutCode: true }]);
     await tg.waitFor(/encendido/);
     tg.say('/conectar uno');
     await tg.waitFor(/Conectado/);

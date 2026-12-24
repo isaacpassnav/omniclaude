@@ -70,8 +70,9 @@ hasta que termina la franja o se reinicia el bot; después ejecuta lo que había
 - Lo que escribas con el bot apagado no se procesa: al volver te dice cuántos mensajes llegaron.
 
 ## Qué proyectos se pueden abrir
-- **⭐ Registrados** en `projects.json`: se abren directo.
-- **🔑 Los demás** de `D:\workDev`, y los repos git de `extraRoots` (tu Escritorio): piden tu código cada vez.
+- **🔑 Todos piden tu código**: los de `D:\workDev`, registrados o no, y los repos git de `extraRoots` (tu Escritorio).
+  Un código aceptado hace menos de 2 minutos también vale.
+- **🔓 Se abren directo** solo los marcados con `"openWithoutCode": true` en `projects.json` (hoy, `omniclaude-sandbox`).
 
 ## Registrar un proyecto
 En la laptop, edita `.omniclaude/projects.json` (modelo: `projects.example.json`), usa rutas con `/` y

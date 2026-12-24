@@ -29,7 +29,7 @@ Leyenda: `[ ]` pendiente · `[x]` hecho · `(§n)` = sección del brief.
       medex) y pre-push propio en los repos que no tengan hooks.
 - [x] `/panico` + candado `.omniclaude/LOCKED` + `pnpm unlock` solo local.
 - [x] Topes: `MAX_TURNS`, `MAX_SESSION_MIN` (cierra la sesión) y `MAX_SESSION_USD` (deja terminar, pregunta y guarda el avance).
-- [x] Proyectos sin registrar y repos de `extraRoots` (Escritorio): se abren con TOTP.
+- [x] Todos los proyectos se abren con TOTP, salvo los marcados `openWithoutCode` (solo el sandbox).
 - [x] Detector de abuso por mensajes/minuto → candado. Horario inusual (`NIGHT_LOCK`, 1-6) → pide TOTP.
 - [x] Aviso a Telegram de intentos desde otros chats (máx. 1 por minuto) y auditoría.
 - [x] `docs/seguridad.md`.

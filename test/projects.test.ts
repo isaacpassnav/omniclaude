@@ -53,12 +53,12 @@ afterEach(() => {
 describe('registro de proyectos', () => {
   it('sin archivo usa las reglas generales y /merge queda apagado', () => {
     const p = ProjectRegistry.load(join(root, 'no-existe.json'), defaults()).forPath(repo);
-    expect(p).toMatchObject({ name: 'app', baseBranch: 'main', allowMerge: false, registered: false });
+    expect(p).toMatchObject({ name: 'app', baseBranch: 'main', allowMerge: false, openWithoutCode: false, registered: false });
   });
 
   it('acepta BOM y completa los valores por defecto', () => {
     const reg = load(`\uFEFF${JSON.stringify({ projects: [{ name: 'App', path: repo }] })}`);
-    expect(reg.byName('app')).toMatchObject({ allowMerge: false, checks: ['test'], registered: true });
+    expect(reg.byName('app')).toMatchObject({ allowMerge: false, openWithoutCode: false, checks: ['test'], registered: true });
     expect(reg.forPath(repo.toUpperCase()).name).toBe('App');
   });
 

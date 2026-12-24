@@ -9,7 +9,8 @@
       "workBranch": "omni/{fecha}-{tarea}",
       "checks": ["typecheck", "lint", "test"],
       "rules": [{ "match": "prisma\\s+migrate", "action": "ask", "reason": "Migraciones de base de datos" }],
-      "allowMerge": false
+      "allowMerge": false,
+      "openWithoutCode": false
     }
   ]
 }
